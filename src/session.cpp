@@ -550,7 +550,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
+        if (done) {
+            if (e_.has_dflash2()) e_.dflash2_inject(used, p);
+            break;
+        }
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the
         // drafts as the draft layer makes them, so verify waits only for what the last of them still needs
         const bool ahead = e_.ngram_reads_ahead();
@@ -572,7 +575,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             const bool samp_df = sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
             std::vector<std::vector<std::pair<int, double>>> q_probs;
-            uint64_t df_rng = s.seed ? (*s.seed ^ 0x85ebca6bULL) : rng();
+            uint64_t df_rng = rng();
             e_.dflash2_draft(e_.pos(), x, drafts, samp_df ? &q_probs : nullptr, samp_df ? s.temperature : 0.0f,
                              samp_df ? &df_rng : nullptr);
             if ((int) drafts.size() > K_) drafts.resize((size_t) K_);

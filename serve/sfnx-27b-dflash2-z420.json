@@ -6,17 +6,19 @@
   "--dflash2",
   "/mnt/storage_8tb_linux/models/gguf/Qwen3.8-27B-Q8_0/dflash2/Qwen3.8-27B-DFlash2-Q8_0.gguf",
   "--max-context",
-  "32768",
+  "65536",
   "--spec",
   "7",
   "--lookup",
   "0",
+  "--conversation-cache-mib",
+  "16384",
   "--batch",
   "1"
  ],
  "cwd": ".",
  "env": {
-  "FNX_KV_RESERVE_MIB": "2560",
+  "FNX_KV_RESERVE_MIB": "2816",
   "FNX_SKIP_BAR1_CHECK": "1",
   "FNX_MLOCK_SOFT": "1",
   "FNX_LMHEAD_6P2": "0"
@@ -38,7 +40,9 @@
   "temperature": 0.6,
   "top_p": 0.95,
   "top_k": 20,
-  "presence_penalty": 0.5
+  "presence_penalty": 1.0,
+  "penalty_last_n": 4096
  },
+ "reasoning_effort": "medium",
  "reasoning_close_retry": true
 }
