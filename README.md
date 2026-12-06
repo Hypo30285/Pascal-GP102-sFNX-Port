@@ -1,10 +1,37 @@
-# Pascal GP102 sFNX Port (`sm61-port` — Dual Quadro P6000/P40 + Ivy Bridge)
+# Qwen 3.8 27B Dense sFNX DFlash2 Inference Engine
 
 <p align="start"><img src="front/web/sphynx.svg" width="96" alt="sFNX"></p>
 
-> **Upstream Credit:** This repository is a pure `sm_61` (NVIDIA Pascal GP102) and Intel Ivy Bridge (`Xeon E5-2697 v2`) hardware port of **[johnfink8/sfnx](https://github.com/johnfink8/sfnx)** (base commit [`9808733`](https://github.com/johnfink8/sfnx/commit/9808733)). Full credit for the `sFNX` tensor-parallel engine, custom PCIe BAR1 P2P ring (`k_ring3`), CUDA-graphed Gated DeltaNet + GQA hybrid architecture, NextN MTP speculative verification, and serving stack belongs to **[John Fink (`@johnfink8`)](https://github.com/johnfink8)**.
+> **Full Engineering Document:** [docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md](docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md)
+>
+> **Upstream Credit:** This repository extends the `sm61-port` (`Hypo30285/Pascal-GP102-sFNX-Port`) hardware port of **[johnfink8/sfnx](https://github.com/johnfink8/sfnx)** (base commit [`9808733`](https://github.com/johnfink8/sfnx/commit/9808733)). Full credit for the `sFNX` tensor-parallel engine, custom PCIe BAR1 P2P ring (`k_ring3`), CUDA-graphed Gated DeltaNet + GQA hybrid architecture, NextN MTP speculative verification, and OpenAI/Anthropic serving stack belongs to **[John Fink (`@johnfink8`)](https://github.com/johnfink8)**.
 
-### Pascal GP102 (`ARCH=61`, `FNX_MODEL=27b`, `FNX_NCARD=2`) on HP Z420 Workstation
+### Headline Results (`Qwen3.8-27B-Q8_0` + `Qwen3.8-27B-DFlash2-Q8_0` on Dual Quadro P6000 `200 W / 200 W`)
+
+| Metric | Verified Result | Notes |
+|---|---:|---|
+| **Coding Accuracy (`coding_eval_v1`)** | **`20/20 PASS (100.0%)`** | `A_algo_py`: `10/10`, `B_sys_py`: `5/5`, `C_cpp17`: `5/5`, `0` truncated, `17/20` natural `</think>` |
+| **Pure Code Speculative Decode (`ref/code1.bin`, `N=3`)** | **`90.0 tok/s`** | `5.89 tok/round`, `79.6%` DFlash 2 acceptance, 100% lossless 256-tok SHA-256 parity |
+| **End-to-End `coding_eval_v1` Decode / Prefill** | **`68.3` / `194.6 tok/s`** | `70.00 tok/s` natural turns, **`79.10–94.8 tok/s`** code output, `2,043.35 s` wall (`2.76x` faster) |
+| **Prose Decode (`ref/prose2.bin`, `N=3`)** | **`40.9 tok/s`** | `FNX_DF2_PCUM=0.30` confidence truncation + `FNX_LMHEAD_6P2=0` `q8s_gemv` |
+| **Overnight Context, Cache & Thermal Safety** | **`65,536` ctx (`16 GiB` cache)** | `85,760` KV positions, `77–79°C`, GPU 1 `2,464–2,515 MiB` free, **`EDAC CE = 0`** |
+
+### Key DFlash 2 & Overnight Swarm Additions (`dflash2-27b` over `sm61-port`)
+- **Native Dual-P6000 `TP=2` DFlash 2 Drafter (`src/dflash2.hpp`, `src/dflash2_kernels.cuh`, `src/s27_dflash2.cu`, `src/s27_prefill.cu`, `src/s27_engine.cu`):** Shards the 5-layer `Q8_0` DFlash 2 drafter across both Quadro P6000s (`~1,062 MiB/card`, `taps=[6,20,34,48,62]`, causal `conv_kernel=2`, 2,048-token SWA F16 KV ring with full NeoX RoPE, BAR1 P2P `k_ring3`) paired with a zero-VRAM AVX1+F16C host selector (`rank=256, top_k=16`).
+- **Phase 1–1D Speed Optimizations (`022a5c0`):** Async `dflash2_inject` via pinned `h_.df_inj_ctl`, GPU-cached `mask_emb`, elimination of duplicate `vhead_all_logits_6p2` in `Engine::top_tokens`, adaptive cumulative probability cutoff (`FNX_DF2_PCUM=0.30`), and `q8s_gemv` full-vocab LM head (`FNX_LMHEAD_6P2=0`, `90.0 tok/s`).
+- **Accuracy & Multi-Turn Swarm Fixes (`08916c0`):** Full-context `penalty_last_n=4096` (`front/engine_limits.py` defaulted to `64`), `"reasoning_effort": "medium"` (eliminating `xhigh` overthinking loops), tail `dflash2_inject(used, p)` + per-turn `rng()` in `src/session.cpp`, `--max-context 65536`, `--conversation-cache-mib 16384`, and `FNX_KV_RESERVE_MIB=2816` in [`serve/sfnx-27b-dflash2-z420.json`](serve/sfnx-27b-dflash2-z420.json).
+
+### Quick Start (`./z420_build.sh` + Serve)
+
+```bash
+./z420_build.sh bin/sfnx bin/s27_run bin/dflash2_unit_test bin/s27_ring_test
+/mnt/storage_8tb_linux/python_projects/venvs/gbench/bin/python -m front.server \
+  --engine sfnx --config serve/sfnx-27b-dflash2-z420.json --host 127.0.0.1 --port 8098
+```
+
+---
+
+### Pascal GP102 (`ARCH=61`, `FNX_MODEL=27b`, `FNX_NCARD=2`) Foundation (`sm61-port`)
 - **Hardware:** Dual NVIDIA Quadro P6000 24 GB GDDR5X (`GP102`, `sm_61`, `150 W` equalized power cap, `PCIe 3.0 x16` Slot 2 + Slot 5, `BAR1 P2P` ring) + Intel Xeon E5-2697 v2 (`12C/24T` Ivy Bridge `AVX + F16C`, `-mno-avx2 -mno-fma`, `128 GB` DDR3-1866 ECC RAM).
 - **Model:** `Qwen3.8-27B-Q8_0.gguf` (`29.05 GB`, `100%` `Q8_0` weights + `blk.64` NextN MTP head + `mmproj-F16.gguf` vision encoder, `65,536` context window across `4` lanes).
 - **What `sm61-port` Adds (`./z420_build.sh`):**
