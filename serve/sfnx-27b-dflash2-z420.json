@@ -38,6 +38,7 @@
  ],
  "sampling": {
   "temperature": 0.6,
+  "think_temperature": 0.9,
   "top_p": 0.95,
   "top_k": 20,
   "presence_penalty": 1.0,
