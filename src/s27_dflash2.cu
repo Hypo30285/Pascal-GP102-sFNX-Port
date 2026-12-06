@@ -203,6 +203,10 @@ DFlash2::DFlash2(const Model& m, const std::string& gguf_path) : g(gguf_path, fa
     causal = g.has("dflash.attention.causal") && g.i("dflash.attention.causal") != 0;
     if (causal) throw std::runtime_error("dflash2: expected non-causal block attention");
 
+    p_min = (float) env_num("FNX_DF2_PMIN", 0.0);
+    p_cum_min = (float) env_num("FNX_DF2_PCUM", 0.30);
+    min_drafts = (int) std::max<long long>(1, std::min<long long>(block_size - 1, env_int("FNX_DF2_MIN_DRAFTS", 2)));
+
     const std::vector<int64_t> tl = g.ia("dflash.target_layers");
     if (tl.empty() || (int) tl.size() > DF_NTAP_MAX)
         throw std::runtime_error("dflash2: invalid target_layers count");
@@ -323,6 +327,7 @@ void DFlash2::select_drafts(int anchor_id, int n_draft, const float* gate_host,
     const bool sample = (temp > 0.0f && rng_state != nullptr);
     const float use_temp = sample ? temp : 1.0f;
 
+    double p_cum = 1.0;
     int pred_tok = anchor_id;
     for (int m = 0; m < n_draft; ++m) {
         if (pred_tok < 0 || pred_tok >= vocab) break;
@@ -344,15 +349,15 @@ void DFlash2::select_drafts(int anchor_id, int n_draft, const float* gate_host,
         }
 
         int pick = (int) std::distance(scores.begin(), std::max_element(scores.begin(), scores.end()));
-        if (sample) {
-            const double smax = scores[(size_t) pick];
-            double sum = 0.0;
-            for (int k = 0; k < K; ++k) {
-                probs[(size_t) k] = std::exp(((double) scores[(size_t) k] - smax) / (double) use_temp);
-                sum += probs[(size_t) k];
-            }
-            for (int k = 0; k < K; ++k) probs[(size_t) k] /= sum;
+        const double smax = scores[(size_t) pick];
+        double sum = 0.0;
+        for (int k = 0; k < K; ++k) {
+            probs[(size_t) k] = std::exp(((double) scores[(size_t) k] - smax) / (double) use_temp);
+            sum += probs[(size_t) k];
+        }
+        for (int k = 0; k < K; ++k) probs[(size_t) k] /= sum;
 
+        if (sample) {
             for (int k = 0; k < K; ++k) sorted_idx[(size_t) k] = k;
             std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int a, int b) {
                 return row[(size_t) a].second < row[(size_t) b].second;
@@ -371,11 +376,17 @@ void DFlash2::select_drafts(int anchor_id, int n_draft, const float* gate_host,
                     break;
                 }
             }
-            if (out_probs) {
-                auto& qv = out_probs->emplace_back();
-                qv.reserve((size_t) K);
-                for (int k = 0; k < K; ++k) qv.emplace_back(row[(size_t) k].second, probs[(size_t) k]);
-            }
+        }
+
+        const double p_step = probs[(size_t) pick];
+        p_cum *= p_step;
+        if (m >= min_drafts && ((p_min > 0.0f && p_step < (double) p_min) || (p_cum_min > 0.0f && p_cum < (double) p_cum_min)))
+            break;
+
+        if (sample && out_probs) {
+            auto& qv = out_probs->emplace_back();
+            qv.reserve((size_t) K);
+            for (int k = 0; k < K; ++k) qv.emplace_back(row[(size_t) k].second, probs[(size_t) k]);
         }
 
         pred_tok = row[(size_t) pick].second;
@@ -388,6 +399,13 @@ void Engine::dflash2_attach(const DFlash2& df) {
     if (df.cards.size() != (size_t) NCARD) throw std::runtime_error("dflash2_attach: card count mismatch");
     df_ = &df;
     const size_t kv_halves = (size_t) df.n_layer * DF_KV_CAP * (2 * DF_NKV * DF_HD);
+
+    std::vector<float> mask_host((size_t) (df.block_size - 1) * N);
+    if (df.block_size > 1) {
+        embed_token(df.mask_token_id, 0, mask_host.data());
+        for (int t = 1; t < df.block_size - 1; ++t)
+            std::memcpy(mask_host.data() + (size_t) t * N, mask_host.data(), (size_t) N * sizeof(float));
+    }
 
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -412,6 +430,11 @@ void Engine::dflash2_attach(const DFlash2& df) {
         db->inj_ctl = dalloc<int>(1);
 
         db->R = dalloc<float>((size_t) MAXT * N);
+        if (df.block_size > 1) {
+            db->mask_emb = dalloc<float>((size_t) (df.block_size - 1) * N);
+            ck(cudaMemcpy(db->mask_emb, mask_host.data(), mask_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+               "dflash2 mask_emb");
+        }
         db->norm = dalloc<float>((size_t) MAXT * N);
         db->dyn = dalloc<float>((size_t) MAXT * DF_CPROJ);
         db->qkv = dalloc<float>((size_t) MAXT * DF_QKV);
@@ -419,7 +442,7 @@ void Engine::dflash2_attach(const DFlash2& df) {
         db->gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         db->bo = dalloc<float>((size_t) MAXT * N);
         if (c == 0) db->gate = dalloc<float>((size_t) MAXT * df.selector_rank);
-        db->head_logits = dalloc<float>(w.out_6p2.hi ? 1 : (size_t) MAXT * (w.v1 - w.v0));
+        db->head_logits = b.head_logits;
         db->blk_kv = dalloc<__half>((size_t) MAXT * 2 * DF_NKV * DF_HD);
 
         db->xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(N));
@@ -469,6 +492,9 @@ void Engine::dflash2_attach(const DFlash2& df) {
         h_.mtp_tk_v = halloc<float>((size_t) NCARD * MAXT * TOPK_N);
         h_.mtp_tk_i = halloc<int>((size_t) NCARD * MAXT * TOPK_N);
         h_.mtp_tk_err = halloc<unsigned>(NCARD);
+    }
+    if (!h_.df_inj_ctl) {
+        h_.df_inj_ctl = halloc<int>(1);
     }
     if (!h_.err) {
         h_.bv = halloc<float>(NCARD * MAXT);
@@ -524,18 +550,27 @@ void Engine::dflash2_inject(int n_rows, int pos0) {
         }
     }
 
-    *h_.mtp_ctl = pos0;
+    *h_.df_inj_ctl = pos0;
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
-        ck(cudaMemcpyAsync(b.df->inj_ctl, h_.mtp_ctl, sizeof(int), cudaMemcpyHostToDevice, b.st), "df_inj ctl");
+        ck(cudaMemcpyAsync(b.df->inj_ctl, h_.df_inj_ctl, sizeof(int), cudaMemcpyHostToDevice, b.st), "df_inj ctl");
         ck(cudaGraphLaunch(b.df_inj_graphs[(size_t) n_rows].exec, b.st), "df_inj launch");
-        ck(cudaStreamSynchronize(b.st), "df_inj sync");
     });
 }
 
 void Engine::dflash2_enqueue_draft(int B, int n_draft) {
     const float eps = df_->eps;
     const float rope_base = df_->rope_base;
+    const long long fast_k = env_int("FNX_DF2_FASTHEAD", 0);
+
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        if (B > 1 && b.df->mask_emb) {
+            ck(cudaSetDevice(b.dev), "df_draft mask set");
+            ck(cudaMemcpyAsync(b.df->R + N, b.df->mask_emb, (size_t) (B - 1) * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
+               "df_draft mask_emb");
+        }
+    }
 
     for (int dl = 0; dl < df_->n_layer; ++dl) {
         for (int c = 0; c < NCARD; ++c) {
@@ -586,7 +621,15 @@ void Engine::dflash2_enqueue_draft(int B, int n_draft) {
         if (c == 0) {
             q8s_gemv(dc.selector_hidden.s, df_->selector_rank, N, db.head_xq, db.gate, df_->selector_rank, n_draft, b.st);
         }
-        if (w.out_6p2.hi) {
+        if (fast_k > 0 && w.out_6p2.hi && w.out_cent_f16 && w.out_cluster_off && w.out_n_clusters > 0) {
+            vhead_df2_fast_topk_6p2(w.out_6p2, w.out_cent_f16, w.out_cluster_off, w.out_n_clusters,
+                                    std::min((int) fast_k, w.out_n_clusters), db.head_xq, n_draft, w.v0,
+                                    db.tk_v, db.tk_i, db.tk_err, b.vh_work, b.st);
+        } else if (fast_k == 0 && w.out_6p2.hi) {
+            vhead_all_logits_6p2(w.out_6p2, db.head_xq, db.head_logits, n_draft, b.st);
+            fnx::top_tokens(db.head_logits, w.v1 - w.v0, n_draft, w.v0, db.zero_pen, db.zero_pen, db.zero_pen, 1, db.dummy_par,
+                            db.tk_v, db.tk_i, db.tk_err, b.st);
+        } else if (w.out_6p2.hi) {
             vhead_top_tokens_6p2(w.out_6p2, db.head_xq, n_draft, w.v0, nullptr, nullptr, nullptr, 0, nullptr,
                                  db.tk_v, db.tk_i, db.tk_err, b.vh_work, b.st);
         } else {
@@ -612,7 +655,6 @@ void Engine::dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_draft
 
     const auto t0 = std::chrono::steady_clock::now();
     embed_token(anchor_tok, pos0, h_.mtp_emb);
-    for (int t = 1; t < B; ++t) embed_token(df_->mask_token_id, pos0 + t, h_.mtp_emb + (size_t) t * N);
 
     h_.mtp_ctl[0] = pos0;
     h_.mtp_ctl[1] = (int) ring_tag();
@@ -638,7 +680,7 @@ void Engine::dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_draft
         CardBuf& b = *cb_[c];
         DFlash2Buf& db = *b.df;
         ck(cudaMemsetAsync(db.tk_err, 0, 4, b.st), "df_draft err0");
-        ck(cudaMemcpyAsync(db.R, h_.mtp_emb, (size_t) B * N * sizeof(float), cudaMemcpyHostToDevice, b.st), "df_draft emb");
+        ck(cudaMemcpyAsync(db.R, h_.mtp_emb, (size_t) N * sizeof(float), cudaMemcpyHostToDevice, b.st), "df_draft emb");
         ck(cudaMemcpyAsync(db.ctl, h_.mtp_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "df_draft ctl");
         ck(cudaEventRecord(b.ev0, b.st), "df_draft ev0");
         ck(cudaGraphLaunch(b.df_graph.exec, b.st), "df_draft launch");
@@ -660,7 +702,6 @@ void Engine::dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_draft
     float gpu_ms = 0.f;
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(cb_[c]->dev), "df_draft sync set");
-        ck(cudaEventSynchronize(cb_[c]->ev1), "df_draft ev sync");
         ck(cudaStreamSynchronize(cb_[c]->st), "df_draft sync");
         err |= h_.err[c];
         tk_err |= h_.mtp_tk_err[c];

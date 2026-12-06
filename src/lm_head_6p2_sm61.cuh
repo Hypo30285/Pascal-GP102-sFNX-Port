@@ -1464,4 +1464,33 @@ void vhead_mtp_fast_topk_6p2(const VHead6p2& w, int row, int v0, float* out_v, i
     vh_ck("vhead_mtp_fast_topk_6p2");
 }
 
+void vhead_df2_fast_topk_6p2(const VHead6p2& w, const uint16_t* cent_f16, const int32_t* cluster_off,
+                             int n_clusters, int top_clusters, const void* y, int T, int v0,
+                             float* out_v, int* out_i, unsigned* err, const VHeadWork& work, void* st) {
+    if (T <= 0 || T > MAXT) throw std::invalid_argument("vhead_df2_fast_topk_6p2: bad T");
+    if (n_clusters <= 0 || n_clusters > w.n_out) throw std::invalid_argument("vhead_df2_fast_topk_6p2: bad n_clusters");
+    if (w.n_out > work.max_rows || w.n_in > work.max_in) {
+        throw std::invalid_argument("vhead_df2_fast_topk_6p2: work buffer too small");
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(st);
+    const int8_t* xq = nullptr;
+    const float* xd = nullptr;
+    launch_stage0_and_get_xy(y, w.n_in, T, work, stream, xq, xd);
+
+    dim3 cgrid((n_clusters + VH_WARPS - 1) / VH_WARPS, T);
+    k_vh_score_centroids<<<cgrid, VH_THREADS, 0, stream>>>(
+        cent_f16, n_clusters, w.n_in, xq, xd, work.lb, T);
+
+    k_vh_expand_clusters<<<T, 256, 0, stream>>>(
+        work.lb, cluster_off, n_clusters, top_clusters, w.n_out, work.cand_idx, work.cand_cnt);
+
+    dim3 s2grid(240, T);
+    k_vh_stage2_top<<<s2grid, VH_THREADS, 0, stream>>>(
+        w.hi, w.lo, w.d, w.n_in, w.n_out, xq, xd, work.cand_idx, work.cand_cnt, work.ub, err);
+
+    k_vh_topk_cand<<<T, 256, 0, stream>>>(
+        work.ub, w.perm_to_vocab, w.n_out, v0, -1, work.cand_idx, work.cand_cnt, out_v, out_i);
+    vh_ck("vhead_df2_fast_topk_6p2");
+}
+
 }  // namespace fnx

@@ -74,6 +74,9 @@ struct DFlash2 {
     float rope_base = 1e7f;
     float logit_scale = 0.0f;
     float softcap = 0.0f;
+    float p_min = 0.0f;
+    float p_cum_min = 0.0f;
+    int min_drafts = 2;
     bool softcap_post = false;
     bool causal = false;
     std::vector<int> target_layers;

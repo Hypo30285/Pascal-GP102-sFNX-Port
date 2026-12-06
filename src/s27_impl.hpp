@@ -54,6 +54,7 @@ struct DFlash2Buf {
     float* inj_xtd = nullptr;
     int* inj_ctl = nullptr;
     float *R = nullptr, *norm = nullptr, *dyn = nullptr, *qkv = nullptr, *apart = nullptr, *gu = nullptr, *bo = nullptr;
+    float* mask_emb = nullptr;        // pre-uploaded (B - 1) * N mask_token_id embeddings
     float* gate = nullptr;            // card 0 only: [MAXT * selector_rank]
     float* head_logits = nullptr;
     __half* blk_kv = nullptr;

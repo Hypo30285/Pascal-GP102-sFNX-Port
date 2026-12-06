@@ -271,6 +271,7 @@ private:
         float* R0;
         float* mtp_emb;
         int* mtp_ctl;
+        int* df_inj_ctl;
         float* ple;
         float* ngram_late;     // FNX_NGRAM=disk, verify: the window's n-gram rows, mapped (the cards read them in place)
         unsigned* ngram_flag;  // mapped: the window's tag once ngram_late holds its rows, ~tag until then. verify sets

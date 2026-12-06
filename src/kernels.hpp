@@ -453,4 +453,10 @@ void vhead_mtp_fast_6p2(const VHead6p2& w, const uint16_t* cent_f16, const int32
 void vhead_mtp_fast_topk_6p2(const VHead6p2& w, int row, int v0, float* out_v, int* out_i, unsigned* err,
                              const VHeadWork& work, void* st);
 
+// Clustered DFlash2 fast-head: scores n_clusters centroids across all T draft rows, expands top_clusters,
+// evaluates exact Stage-2 rows, and extracts TOPK_N sorted candidates per row into (out_v, out_i).
+void vhead_df2_fast_topk_6p2(const VHead6p2& w, const uint16_t* cent_f16, const int32_t* cluster_off,
+                             int n_clusters, int top_clusters, const void* y, int T, int v0,
+                             float* out_v, int* out_i, unsigned* err, const VHeadWork& work, void* st);
+
 }  // namespace fnx

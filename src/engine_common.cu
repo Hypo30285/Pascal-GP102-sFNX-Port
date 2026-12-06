@@ -671,7 +671,9 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
                 fnx::vhead_top_tokens_6p2(w.out_6p2, b.head_xq, T, w.v0, b.tk_pen_tok, b.tk_pen_cnt, b.tk_pen_n, stride, b.tk_par,
                                           b.tk_v, b.tk_i, b.tk_err, b.vh_work, b.st);
             } else {
+#if !FNX_27B
                 fnx::vhead_all_logits_6p2(w.out_6p2, b.head_xq, b.head_logits, T, b.st);
+#endif
                 fnx::top_tokens(b.head_logits, w.v1 - w.v0, T, w.v0, b.tk_pen_tok, b.tk_pen_cnt, b.tk_pen_n, stride, b.tk_par,
                                 b.tk_v, b.tk_i, b.tk_err, b.st);
             }
