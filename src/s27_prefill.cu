@@ -9,6 +9,7 @@
 // and with the draft layer attached its K/V (the draft layer over the chunk's final rows, each paired with the token
 // after it, up to its K/V).
 #include "pf_common.cuh"
+#include "dflash2_kernels.cuh"
 #include "engine.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
@@ -174,6 +175,9 @@ struct Engine::Pf {
     int next_dev = 0;
     std::vector<PfRingOp> plan;
     unsigned seq = 0;
+    float* df_enc[PF_K] = {};
+    __half* df_tmp16 = nullptr;
+    size_t df_cap = 0;
 };
 
 namespace {
@@ -415,6 +419,20 @@ void Engine::prefill_alloc() {
     }
 }
 
+void Engine::dflash2_prefill_alloc() {
+    if (!df_ || pf_.empty() || pf_[0]->df_tmp16) return;
+    const size_t cap = (size_t) std::min(pf_c_, df_->swa_window);
+    for (int c = 0; c < NCARD; ++c) {
+        Pf& p = *pf_[(size_t) c];
+        ckc(cudaSetDevice(p.dev), "dflash2 prefill alloc set");
+        pf_card_bytes = 0;
+        p.df_cap = cap;
+        for (int k = 0; k < PF_K; ++k) p.df_enc[k] = palloc<float>(cap * N);
+        p.df_tmp16 = palloc<__half>(cap * N);
+        ckc(cudaDeviceSynchronize(), "dflash2 prefill alloc sync");
+    }
+}
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
@@ -427,6 +445,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             const int T = (int) (e - i), p0 = pos_;
             verify(std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e));
             commit(T);
+            if (df_) dflash2_inject(T, p0);
             if (mtp_) {
                 std::vector<int> next(tokens.begin() + (long) i + 1, tokens.begin() + (long) e);
                 next.push_back(e < nt ? tokens[e] : after);
@@ -492,6 +511,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // the history)
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; };
+    const int df_keep_from = df_ ? std::max(0, pos_ + (int) nt - df_->swa_window) : INT32_MAX;
     for (size_t i = 0; i < nt; i += (size_t) PF_K * pf_c_) {
         const auto t_pass = std::chrono::steady_clock::now();
         const int rows = (int) std::min(nt - i, (size_t) PF_K * pf_c_), nk = (rows + pf_c_ - 1) / pf_c_;
@@ -576,6 +596,16 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                     const LayerW& L = w.L[l];
                     if (l > 0) summed(b, p);
                     k_pf_add_norm<<<C, 1024, 0, b.st>>>(p.R, l > 0 ? p.bo : nullptr, L.attn_norm, p.xf, p.xh, eps);
+                    if (df_ && df_->tap_slot[l] >= 0 && pos0 + C > df_keep_from) {
+                        const int slot = df_->tap_slot[l];
+                        const int r0 = std::max(0, df_keep_from - pos0);
+                        const int ck_rows = C - r0;
+                        if ((size_t) ck_rows > p.df_cap) throw std::runtime_error("prefill: df_cap exceeded");
+                        k_df_f32_to_f16<<<grid_for((size_t) ck_rows * N), 256, 0, b.st>>>(p.R + (size_t) r0 * N, p.df_tmp16, (size_t) ck_rows * N);
+                        pf_dense(p, df_->cards[c].fc_slices[slot], p.df_tmp16, ck_rows, slot == 0 ? p.df_enc[cur] : p.big);
+                        if (slot > 0)
+                            k_df_add_inplace<<<grid_for((size_t) ck_rows * N), 256, 0, b.st>>>(p.df_enc[cur], p.big, (size_t) ck_rows * N);
+                    }
                     if (!is_attn(l)) {
                         const int nv = w.nv();
                         pf_dense(p, L.qkvz, p.xh, C, p.big);
@@ -613,8 +643,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         for (int j = 0; j < nk; ++j) {
             use(j);
-            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+            each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 summed(b, p);
+                if (df_ && pos0 + C > df_keep_from) {
+                    const int r0 = std::max(0, df_keep_from - pos0);
+                    const int ck_rows = C - r0;
+                    k_df_rms_norm_q8<<<ck_rows, 1024, 0, b.st>>>(p.df_enc[cur], df_->cards[c].enc_norm, p.big, nullptr, nullptr, df_->eps, 0);
+                    k_df_f32_to_f16<<<grid_for((size_t) ck_rows * N), 256, 0, b.st>>>(p.big, p.df_tmp16, (size_t) ck_rows * N);
+                    for (int dl = 0; dl < df_->n_layer; ++dl) {
+                        pf_dense(p, df_->cards[c].L[dl].wkv, p.df_tmp16, ck_rows, p.big);
+                        __half* kv_layer = b.df_kv + (size_t) dl * DF_KV_CAP * (2 * DF_NKV * DF_HD);
+                        k_df_inject_kv<<<dim3(2 * DF_NKV, ck_rows), DF_HD, 0, b.st>>>(
+                            p.big, df_->cards[c].L[dl].k_norm, kv_layer, nullptr, pos0 + r0, df_->eps, df_->rope_base);
+                    }
+                    ckc(cudaGetLastError(), "dflash2 (prompt)");
+                }
                 if (!mtp_) return;
                 // the draft layer over the chunk, for its K/V: row t's h is its final row after the output norm, its e the
                 // token after it

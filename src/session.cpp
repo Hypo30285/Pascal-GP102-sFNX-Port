@@ -563,6 +563,45 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         drafts.clear();
         prefetch();
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
+        if (e_.has_dflash2()) {
+            e_.dflash2_inject(used, p);
+            mtp_round = false;
+            if (!speculate) {
+                drafts.clear(), qs.clear();
+                continue;
+            }
+            const bool samp_df = sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
+            std::vector<std::vector<std::pair<int, double>>> q_probs;
+            uint64_t df_rng = s.seed ? (*s.seed ^ 0x85ebca6bULL) : rng();
+            e_.dflash2_draft(e_.pos(), x, drafts, samp_df ? &q_probs : nullptr, samp_df ? s.temperature : 0.0f,
+                             samp_df ? &df_rng : nullptr);
+            if ((int) drafts.size() > K_) drafts.resize((size_t) K_);
+            qs.assign(drafts.size(), Dist{});
+            if (samp_df) {
+                for (size_t j = 0; j < drafts.size() && j < q_probs.size(); ++j) {
+                    qs[j].ids.reserve(q_probs[j].size());
+                    qs[j].p.reserve(q_probs[j].size());
+                    for (const auto& qp : q_probs[j]) {
+                        qs[j].ids.push_back(qp.first);
+                        qs[j].p.push_back(qp.second);
+                    }
+                }
+            }
+            if (!drafts.empty()) {
+                std::vector<int> lkp = lookup(ctx, drafts[0]);
+                if (lkp.size() > drafts.size()) {
+                    Dist q0 = std::move(qs[0]);
+                    drafts = std::move(lkp);
+                    qs.assign(drafts.size(), Dist{});
+                    qs[0] = std::move(q0);
+                    ++st.lookup_rounds;
+                }
+            }
+            st.draft_ms += e_.last_draft_ms;
+            st.draft_gpu_ms += e_.last_draft_gpu_ms;
+            ++st.draft_calls;
+            continue;
+        }
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         Dist q1;

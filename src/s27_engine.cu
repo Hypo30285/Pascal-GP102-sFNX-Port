@@ -124,8 +124,10 @@ struct Rows {
 // and their share of the KV heads projected, the window's K/V stored, attention over every position, the card's heads through
 // wo, summed across the cards into b.bo (folded into R by the next half)
 void attn_half(CardBuf& b, const LayerW& L, float* R, bool pend, int slot, const Rows& rows, int q0, int kv0, int call, int T, float eps,
-               const Rope& rope) {
+               const Rope& rope, float* df_tap_dst = nullptr) {
     add_norm(b, R, pend ? b.bo : nullptr, L.attn_norm, nullptr, T, eps, true);
+    if (df_tap_dst)
+        ck(cudaMemcpyAsync(df_tap_dst, R, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "dflash2 tap");
     mv(b, L.wq, b.xq, b.qkv, T);
     k_s27_prep<<<dim3(S27_NQ + 2 * S27_NKV, T), HD, 0, b.st>>>(b.qkv, S27_QKV, L.q_norm, L.k_norm, b.pool, slot, rows.ctl, b.pt, rows.lr,
                                                                 rows.tabs, eps, rope);
@@ -457,6 +459,7 @@ int Engine::add_lane() {
                 L.chist[l] = (float*) take((size_t) 2 * 3 * w.conv_ch() * 4);
             }
         L.ctl = dalloc<int>(2);
+        if (df_) L.df_kv = dalloc<__half>((size_t) df_->n_layer * DF_KV_CAP * (2 * DF_NKV * DF_HD));
         b.lanes.push_back(L);
     }
     return (int) lanes_.size() - 1;
@@ -506,6 +509,8 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
     if (kv)   // the pages holding positions 0 .. pos (every layer's K/V, the draft layer's too)
         for (int i = 0; i <= pos / S27_PP && i < (int) pages.size(); ++i)
             v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * S27_PAGE), S27_PAGE * sizeof(__half));
+    if (kv && b.df_kv && b.df_kv_bytes)
+        v.emplace_back((char*) b.df_kv, b.df_kv_bytes);
     return v;
 }
 
@@ -536,12 +541,16 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 add_norm(b, b.R, l > 0 ? b.bo : nullptr, L.attn_norm, b.mixed, T, eps, true);
+                if (df_ && !lanes && df_->tap_slot[l] >= 0)
+                    ck(cudaMemcpyAsync(b.df->taps[df_->tap_slot[l]], b.R, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
+                       "dflash2 tap");
                 q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 gdn(b, w, L, l);
                 mv(b, L.ssm_out, b.xq, b.bo, T);
                 sum_cards(b, b.bo, T, b.ctl, call);
             } else {
-                attn_half(b, L, b.R, l > 0, s27_slot(l), rows_of(b), w.q0, w.kv0, call, T, eps, rope_of(lanes ? nullptr : b.mrope));
+                float* tap = (df_ && !lanes && df_->tap_slot[l] >= 0) ? b.df->taps[df_->tap_slot[l]] : nullptr;
+                attn_half(b, L, b.R, l > 0, s27_slot(l), rows_of(b), w.q0, w.kv0, call, T, eps, rope_of(lanes ? nullptr : b.mrope), tap);
             }
         });
         ++call;

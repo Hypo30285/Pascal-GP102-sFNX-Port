@@ -7,6 +7,7 @@
 #include <functional>
 #include <vector>
 
+#include "dflash2.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 #include "owned.hpp"
@@ -40,6 +41,31 @@ struct LaneDev {
     int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
     int* mrope_buf = nullptr;         // the lane's rotary table ([max_ctx][3]), made at its first image
     int* mrope = nullptr;             // mrope_buf while its sequence holds an image, else null (rotary position = cell)
+    __half* df_kv = nullptr;          // DFlash2 circular SWA KV buffer [df_n_layer][DF_KV_CAP][2][DF_NKV][DF_HD]
+};
+
+struct DFlash2Buf {
+    float* taps[DF_NTAP_MAX] = {};
+    float* inj_enc = nullptr;
+    float* inj_tmp = nullptr;
+    float* inj_kv = nullptr;
+    void* inj_xq = nullptr;
+    int8_t* inj_xtq = nullptr;
+    float* inj_xtd = nullptr;
+    int* inj_ctl = nullptr;
+    float *R = nullptr, *norm = nullptr, *dyn = nullptr, *qkv = nullptr, *apart = nullptr, *gu = nullptr, *bo = nullptr;
+    float* gate = nullptr;            // card 0 only: [MAXT * selector_rank]
+    float* head_logits = nullptr;
+    __half* blk_kv = nullptr;
+    void *xq = nullptr, *aq = nullptr, *hq = nullptr, *head_xq = nullptr;
+    int8_t *xtq = nullptr, *atq = nullptr, *htq = nullptr, *head_xtq = nullptr;
+    float *xtd = nullptr, *atd = nullptr, *htd = nullptr, *head_xtd = nullptr;
+    float* tk_v = nullptr;
+    int* tk_i = nullptr;
+    unsigned* tk_err = nullptr;
+    int* ctl = nullptr;               // [2]: {pos0, ring_tag}
+    int* zero_pen = nullptr;
+    float* dummy_par = nullptr;
 };
 
 // the widest q8_1 row a window quantizes: the draft layer's [e | h], the FFN's slice, the attention's heads
@@ -118,6 +144,11 @@ struct CardBuf {
     float* mtp_tk_v = nullptr;
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
     unsigned* mtp_tk_err = nullptr;
+    DFlash2Buf* df = nullptr;
+    __half* df_kv = nullptr;
+    size_t df_kv_bytes = 0;
+    GraphSlot df_graph;
+    std::vector<GraphSlot> df_inj_graphs = std::vector<GraphSlot>(MAXT + 1);
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -129,6 +160,7 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
     b.S = L.S;
     b.chist = L.chist;
     b.mrope = L.mrope;
+    b.df_kv = L.df_kv;
 }
 inline cudaError_t reset_hists(CardBuf&) { return cudaSuccess; }   // the recurrent layers' are all it has
 constexpr int HIST_JOBS = 0;

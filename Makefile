@@ -118,7 +118,7 @@ FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 NVFLAGS += -DFNX_27B=$(FNX_27B)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next only (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
-S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
+S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe bin/dflash2_unit_test
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's, not FNX_MODEL=27b's))
@@ -167,7 +167,8 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,)
 FNX_CPU_OBJ := $(if $(filter 0,$(FNX_27B)),build/kq_avx1.o,)
-ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o $(FNX_CPU_OBJ) build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
+S27_DF_OBJ := $(if $(filter 1,$(FNX_27B)),build/s27_dflash2.o,)
+ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o $(FNX_CPU_OBJ) $(S27_DF_OBJ) build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
 PIC := -Xcompiler -fPIC
 build/kq_avx1.o: src/kq_avx1.cpp $(STAMPS)
 	@mkdir -p build
@@ -197,6 +198,9 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) $(CUDA_RPATH) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(CUDA_RPATH) -o $@ $^ -lcublas -lcuda -lpthread
+bin/dflash2_unit_test: build/tool_dflash2_unit_test.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) $(CUDA_RPATH) -o $@ $^ -lcublas -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o

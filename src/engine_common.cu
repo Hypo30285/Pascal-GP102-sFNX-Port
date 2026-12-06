@@ -255,6 +255,16 @@ void Engine::warm_graphs() {
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+#if FNX_27B
+    if (df_) {
+        verify(std::vector<int>{tok});
+        commit(1);
+        dflash2_inject(1, 0);
+        std::vector<int> tmp;
+        dflash2_draft(1, tok, tmp);
+        reset();
+    }
+#endif
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
@@ -325,6 +335,11 @@ Engine::~Engine() {
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
+#if FNX_27B
+        if (b->df_graph.exec) cudaGraphExecDestroy(b->df_graph.exec);
+        for (CardBuf::GraphSlot& s : b->df_inj_graphs)
+            if (s.exec) cudaGraphExecDestroy(s.exec);
+#endif
     }
 #if !FNX_27B
     if (cpu_pool_) {

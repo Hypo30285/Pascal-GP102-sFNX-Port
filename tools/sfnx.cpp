@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "../src/batch.hpp"
+#include "../src/dflash2.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
@@ -63,7 +64,7 @@ void say(const std::string& line) {
 }
 
 struct Args {
-    std::string gguf, mtp_dir, draft_vocab;
+    std::string gguf, mtp_dir, draft_vocab, dflash2_gguf;
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
@@ -81,6 +82,7 @@ Args parse_args(int argc, char** argv) {
         if (k == "--serve") serve = true;
         else if (k == "--native") a.gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
+        else if (k == "--dflash2") a.dflash2_gguf = val();
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
         else if (k == "--spec") a.K = std::stoi(val());
@@ -98,7 +100,16 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+    if (a.gguf.empty()) throw std::runtime_error("--native is required");
+    if (!a.dflash2_gguf.empty()) {
+#if !FNX_27B
+        throw std::runtime_error("--dflash2 is only supported in FNX_MODEL=27b builds");
+#endif
+        if (!a.mtp_dir.empty()) throw std::runtime_error("cannot combine --dflash2 with --mtp");
+        if (a.batch > 1) throw std::runtime_error("--dflash2 requires --batch 1");
+    } else if (a.mtp_dir.empty()) {
+        throw std::runtime_error("--mtp or --dflash2 is required");
+    }
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -1024,12 +1035,19 @@ int main(int argc, char** argv) {
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
+    std::optional<fnx::DFlash2> df;
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
-        e.emplace(*m, a.max_ctx, a.batch);
-        e->mtp_attach(*mtp);
+        if (!a.dflash2_gguf.empty()) {
+            df.emplace(*m, a.dflash2_gguf);
+            e.emplace(*m, a.max_ctx, a.batch);
+            e->dflash2_attach(*df);
+        } else {
+            mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+            e.emplace(*m, a.max_ctx, a.batch);
+            e->mtp_attach(*mtp);
+        }
     } catch (const std::exception& ex) {
         fail(ex);
     }

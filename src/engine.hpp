@@ -25,6 +25,7 @@ struct Refused : std::runtime_error {
 struct CardBuf;
 struct CardPool;
 class CpuExpertPool;
+struct DFlash2;
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
@@ -89,6 +90,26 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
+#if FNX_27B
+    void dflash2_attach(const DFlash2& df);
+    bool has_dflash2() const { return df_ != nullptr; }
+    int dflash2_max_drafts() const;
+    // Inject n_rows target-layer tap vectors captured during the last verify() at pos0..pos0+n_rows-1.
+    void dflash2_inject(int n_rows, int pos0);
+    // Run the B=block_size DFlash2 block-diffusion pass and selector walk starting from anchor_tok at pos0.
+    // When out_probs != nullptr and temp > 0, populates per-step (token_id, q_prob) distributions for rejection sampling.
+    void dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_drafts,
+                       std::vector<std::vector<std::pair<int, double>>>* out_probs = nullptr,
+                       float temp = 0.0f, uint64_t* rng_state = nullptr);
+#else
+    void dflash2_attach(const DFlash2&) {}
+    bool has_dflash2() const { return false; }
+    int dflash2_max_drafts() const { return 0; }
+    void dflash2_inject(int, int) {}
+    void dflash2_draft(int, int, std::vector<int>&,
+                       std::vector<std::vector<std::pair<int, double>>>* = nullptr,
+                       float = 0.0f, uint64_t* = nullptr) {}
+#endif
     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
@@ -307,6 +328,12 @@ private:
     } rows_pending_;
     void mtp_enqueue(int T);
     const Mtp* mtp_ = nullptr;
+#if FNX_27B
+    const DFlash2* df_ = nullptr;
+    void dflash2_prefill_alloc();
+    void dflash2_enqueue_inject(int T);
+    void dflash2_enqueue_draft(int B, int n_draft);
+#endif
     std::vector<Pf*> pf_;
     // the prompt path's rows per chunk (FNX_PF_ROWS, a multiple of MAXT up to 8192, default 4096: prompts over 1k tokens
     // read ~20% faster than at 1024 for ~1.1 GiB more a card; Q4 at 262k makes room with FNX_EXPERT_RAM_GIB) and its jobs

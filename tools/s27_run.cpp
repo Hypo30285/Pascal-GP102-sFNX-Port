@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/dflash2.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/model.hpp"
@@ -33,7 +34,9 @@ int main(int argc, char** argv) {
         return (int) v;
     };
     const int gen = arg(3, "GEN", 0, 1 << 20, 0);
-    const int K = arg(4, "K", 0, MAXT - 1, 4);
+    const char* df_path = std::getenv("S27_DFLASH2");
+    const bool use_df = df_path && *df_path;
+    const int K = arg(4, "K", 0, MAXT - 1, use_df ? 7 : 4);
     const int LK = arg(5, "LOOKUP", 0, MAXT - 1, 15), LNG = 3;
     long long bench = 0;   // S27_BENCH: the window-size sweep instead of decode; a whole number, on when not 0
     if (const char* bs = std::getenv("S27_BENCH")) {
@@ -44,9 +47,18 @@ int main(int argc, char** argv) {
     const char* dv = std::getenv("S27_DRAFT_VOCAB");
     const auto t0 = std::chrono::steady_clock::now();
     Model m(argv[1]);
-    Mtp mtp(m, "nextn", dv ? dv : "data/draft_vocab_en.bin");
+    std::unique_ptr<Mtp> mtp;
+    std::unique_ptr<DFlash2> df;
+    if (use_df) {
+        df = std::make_unique<DFlash2>(m, df_path);
+    } else {
+        mtp = std::make_unique<Mtp>(m, "nextn", dv ? dv : "data/draft_vocab_en.bin");
+    }
     Engine e(m, ctx_len, 1);
-    if (K) e.mtp_attach(mtp);
+    if (K) {
+        if (df) e.dflash2_attach(*df);
+        else e.mtp_attach(*mtp);
+    }
     const auto t1 = std::chrono::steady_clock::now();
     std::fprintf(stderr, "s27: loaded in %.1f s; prompt %zu tokens\n", std::chrono::duration<double>(t1 - t0).count(), prompt.size());
     e.prefill(std::vector<int>(prompt.begin(), prompt.end() - 1), prompt.back());
@@ -96,12 +108,31 @@ int main(int argc, char** argv) {
     long offered = 0, accepted = 0;
     double gpu_ms = 0, draft_ms = 0;
     int d1 = -1, d1_row = 0;   // the draft layer's guess for the next token, and the row of its pass it came from
+    std::vector<int> df_drafts;
+    if (K && e.has_dflash2()) {
+        // Seed DFlash2 for the first round using the prompt's last token via verify(1) -> inject -> draft,
+        // or simply run first round with empty drafts so verify({prompt.back()}) captures its tap row cleanly.
+        df_drafts.clear();
+    }
     const auto t3 = std::chrono::steady_clock::now();
     while ((int) out.size() < gen) {
         const int p = e.pos();
         std::vector<int> d = lookup();
         const auto td = std::chrono::steady_clock::now();
-        if (K && d1 >= 0 && (d.size() < 3 || d[0] != d1)) {
+        if (K && e.has_dflash2()) {
+            if (!df_drafts.empty()) {
+                const int use_k = std::min(K, (int) df_drafts.size());
+                if ((int) d.size() >= 3 && d[0] == df_drafts[0] && (int) d.size() > use_k) {
+                    ++lookup_rounds;
+                } else {
+                    d.assign(df_drafts.begin(), df_drafts.begin() + use_k);
+                }
+            } else if (d.size() >= 3 && (LK > 0)) {
+                ++lookup_rounds;
+            } else {
+                d.clear();
+            }
+        } else if (K && d1 >= 0 && (d.size() < 3 || d[0] != d1)) {
             d.assign(1, d1);
             int row = d1_row;
             while ((int) d.size() < K) {
@@ -130,7 +161,12 @@ int main(int argc, char** argv) {
         }
         if (o[a] == 248046 || o[a] == 248044) break;   // eos or the BOS id
         const auto tc = std::chrono::steady_clock::now();
-        if (K) d1 = e.draft(a + 1, true, 0, std::vector<int>(o.begin(), o.begin() + a + 1), p), d1_row = a;
+        if (K && e.has_dflash2()) {
+            e.dflash2_inject(a + 1, p);
+            e.dflash2_draft(e.pos(), o[a], df_drafts);
+        } else if (K) {
+            d1 = e.draft(a + 1, true, 0, std::vector<int>(o.begin(), o.begin() + a + 1), p), d1_row = a;
+        }
         draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t3).count();
