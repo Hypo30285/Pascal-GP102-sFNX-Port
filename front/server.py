@@ -889,6 +889,9 @@ class StrataEngine:
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
+        tt = sampling.get("think_temperature")
+        if isinstance(tt, (int, float)) and not isinstance(tt, bool) and float(tt) >= 0.0:
+            keys += f" think_temperature={float(tt)!r}"
         tp = sampling.get("top_p")
         if isinstance(tp, (int, float)) and float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
@@ -4951,6 +4954,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or value < 0:
                 raise SystemExit(f"[sfnx] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
+        elif key == "think_temperature":
+            if not number or value < 0:
+                raise SystemExit(f"[sfnx] config sampling.think_temperature={value!r}: expected a number >= 0")
+            out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise SystemExit(f"[sfnx] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
@@ -4986,7 +4993,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[sfnx] config sampling.seed={value!r}: expected an integer 0..{SEED_MAX}")
             out[key] = int(value)
         else:
-            raise SystemExit(f"[sfnx] config sampling.{key}: not a sampling setting (temperature, top_p, top_k, min_p, "
+            raise SystemExit(f"[sfnx] config sampling.{key}: not a sampling setting (temperature, think_temperature, top_p, top_k, min_p, "
                              "presence_penalty, repetition_penalty, frequency_penalty, penalty_last_n, seed)")
     return out
 
@@ -5009,7 +5016,7 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+    for key, integer in (("temperature", False), ("think_temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
         value = (req or {}).get(key)
