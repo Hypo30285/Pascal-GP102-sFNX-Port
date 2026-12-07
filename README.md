@@ -1,103 +1,107 @@
-# Qwen 3.8 27B Dense sFNX DFlash2 Inference Engine
+# Qwen4-35B-A3B Pascal `GP102` Multi-GPU `sFNX` + `DFlash2` Race Engine
 
 ![sFNX](front/web/sphynx.svg)
 
-**Tensor-Parallel (`TP=2`) Pascal `sm_61` + Ivy Bridge Port & Native DFlash 2 Speculative Engine on Dual NVIDIA Quadro P6000 (48 GiB Total VRAM) in a 2013 HP Z420 Workstation.**
+**Pascal `GP102` Die-Optimized (`sm_61`, Zero Tensor Cores) Multi-GPU Tensor-Parallel (`2 / 4 / 8` GPUs) Inference Engine for NVIDIA Quadro P6000, Tesla P40, GTX 1080 Ti & Titan Xp — with Built-In Multi-Client Browser UI, OpenAI/Anthropic APIs, and Optional Native Linux GTK3 GUI.**
 
-- **Full Engineering Report:** [docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md](docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md)
-- **Chart Generator Script:** [docs/charts/generate_charts.py](docs/charts/generate_charts.py)
-- **Production Overnight Serve Config:** [serve/sfnx-27b-dflash2-z420.json](serve/sfnx-27b-dflash2-z420.json)
-- **Upstream Credit:** Derived from **[johnfink8/sfnx](https://github.com/johnfink8/sfnx)** (base commit `9808733`) via [Hypo30285/Pascal-GP102-sFNX-Port](https://github.com/Hypo30285/Pascal-GP102-sFNX-Port). Full credit for the core `sFNX` tensor-parallel engine, custom PCIe BAR1 P2P store ring (`k_ring3`), CUDA-graphed Gated DeltaNet + GQA hybrid trunk, NextN MTP pipeline, and `front/` OpenAI/Anthropic HTTP server belongs to **John Fink (`@johnfink8`)**. Every Pascal `sm_61` kernel port, Ivy Bridge host adaptation, DFlash 2 `TP=2` implementation, and accuracy/swarm tuning documented here was custom-built and benchmarked on our 2-GPU HP Z420 hardware.
-
----
-
-## Headline Results (`Qwen3.8-27B-Q8_0` + `Qwen3.8-27B-DFlash2-Q8_0`, `200 W / 200 W`)
-
-| Metric | Verified Result | Notes |
-|---|---:|---|
-| **Coding Accuracy (`coding_eval_v1`)** | **`20/20 PASS (100.0%)`** | `A_algo_py`: `10/10`, `B_sys_py`: `5/5`, `C_cpp17`: `5/5`, `0` truncations, `17/20` natural `</think>` |
-| **Pure Code Decode (`ref/code1.bin`, `N=3`)** | **`90.0 tok/s`** | `89.7/90.2/90.0` (`5.89 tok/rnd`, `79.6%` acc, **`8.5x`** vs `llama.cpp -sm layer` bare `10.6 t/s`, **`3.81x`** vs `sfnx` bare `23.6 t/s`) |
-| **End-to-End `coding_eval_v1` Speed** | **`68.3` / `194.6 tok/s`** | Median `tg` / `pp`; natural turns **`70.0 tok/s`**, code output **`79.1–94.8 tok/s`**, `2,043.35 s` (`34.1 min`) total wall (**`2.76x`** faster than `xhigh`) |
-| **DP4A Prompt Prefill (`k_pf_q8s_dp4a`)** | **`378 tok/s` (`512`) / `361 tok/s` (`8K`)** | Native Pascal `__dp4a` INT8 GEMM (`3.2–3.9x` faster than V100 `f16` fallback on `sm_61`) |
-| **Lossless `Q8_0` Fidelity** | **`100%` Exact Parity** | `100%` 256-token SHA-256 greedy parity; `300/300` Top-1 logit match vs `llama.cpp` CUDA (`KL mean 1.28e-4`) |
-| **Overnight Agent-Swarm Config** | **`65,536` ctx + `16 GiB` KV cache** | `85,760` F16 KV positions, `77–79°C`, GPU 0 `3,297 MiB` free, GPU 1 (display) `2,515 MiB` free, **`EDAC CE = 0`** |
-
-![Qwen 3.8 27B Dense Decode Speed Journey on Dual Quadro P6000](docs/charts/01_decode_optimization_journey.png)
-
-![coding_eval_v1 Speed vs Accuracy Pareto Trajectory](docs/charts/02_accuracy_vs_speed_pareto.png)
+- **Full Multi-GPU & Multi-Client Guide:** [docs/MULTI_GPU_AND_MULTI_CLIENT_GUIDE.md](docs/MULTI_GPU_AND_MULTI_CLIENT_GUIDE.md)
+- **Complete Benchmark & Engineering Dossier:** [docs/QWEN4_35B_SFNX_DFLASH2_Z420_DOSSIER.md](docs/QWEN4_35B_SFNX_DFLASH2_Z420_DOSSIER.md)
+- **Upstream Credit:** Derived from **[johnfink8/sfnx](https://github.com/johnfink8/sfnx)** (base commit `9808733`). Full credit for the core `sFNX` tensor-parallel engine, PCIe BAR1 P2P store ring (`k_ring3`), CUDA-graphed Gated DeltaNet + GQA hybrid trunk, continuous multi-slot batching scheduler, and `front/` OpenAI/Anthropic + Browser UI server belongs to **John Fink (`@johnfink8`)**. All Pascal `GP102` (`sm_61`) Split-`Q8S` MoE kernels, `__dp4a` prefill GEMMs, `DFlash2` `TP=2` speculative engine, Intel Ivy Bridge (Xeon v2+) host adaptations, and optional native GTK3 desktop GUI were built and verified on Dual Quadro P6000 hardware.
 
 ---
 
-## HP Z420 Workstation Platform (`2-GPU` Custom Target)
+## Hardware & Instruction-Set Compatibility
 
-Unlike the upstream 3-GPU Tesla V100 (`sm_70`) MoE configuration, this engine is compiled specifically for legacy workstation hardware with zero Tensor Cores and no `AVX2`:
+### 1. NVIDIA Pascal `GP102` Die-Optimized Multi-GPU (`sm_61`, Zero Tensor Cores)
+Specifically engineered for the **Pascal `GP102`** silicon (`sm_61`, native INT8 `__dp4a`, `48 KB` shared memory, CUDA `12.x`):
+- **Quadro P6000 (`24 GB` GDDR5X)** — Hardware-verified `2× P6000` (`48 GB`) at **`160.0–209.2 tok/s`** (`100%` pure `Q8_0` + `DFlash2` + `131K` context).
+- **Tesla P40 (`24 GB` GDDR5)** — Same `24 GB` VRAM capacity (`2×` = `48 GB`, `4×` = `96 GB`); runs pure `Q8_0` + `DFlash2` + `131K–262K` context identically.
+- **GTX 1080 Ti (`11 GB` GDDR5X) / Titan Xp (`12 GB` GDDR5X)** — Run pure `Q8_0` across **`4×` (`44–48 GB`, `FNX_NCARD=4`)** or **`8×` (`88–96 GB`, `FNX_NCARD=8`)** cards, or use a `Q4_K` routed-expert GGUF on `2×` cards (`22–24 GB`).
+- **Multi-GPU Tensor Parallelism (`FNX_NCARD`):**
+  - `FNX_MODEL=qwen4_35b`: **`2`, `4`, or `8` GPUs** (compile-time verified in `src/card_split.hpp`; `2` hardware-verified on Dual P6000).
+  - `FNX_MODEL=27b`: **`2`, `3`, or `4` GPUs**.
+  - `FNX_MODEL=fnx` (180B): **`2`, `3`, `4`, `6`, or `8` GPUs**.
+  - Other CUDA architectures (`ARCH=70` V100, `80` A100, `86` RTX 3090, `89`, `90`, `100`, `120`) remain selectable at build time.
 
-| Component | Hardware / Toolchain Specification | Engineering Impact |
-|---|---|---|
-| **GPUs (`TP=2`)** | Dual NVIDIA Quadro P6000 24 GB GDDR5X (`GP102`, `sm_61`, Slot 2 + Slot 5 `PCIe 3.0 x16`) | Zero `FP16`/`BF16`/`HMMA` Tensor Cores; relies on `__dp4a` INT8 (`30.58 TOPS`), `48 KB/block` shared memory, and `7.1–7.2 GB/s` BAR1 P2P stores (`k_ring3`) |
-| **Host CPU** | Intel Xeon E5-2697 v2 (`12C / 24T`, Ivy Bridge-EP) | `AVX1 + F16C` only — strictly compiled with `-march=ivybridge -mavx -mf16c -mno-avx2 -mno-fma -DGGML_BMI2=OFF` (zero `AVX2/FMA3/BMI2` instructions) |
-| **System Memory** | `128 GiB` DDR3-1866 ECC RDIMM | Linux page cache holds full `27.05 GiB` target GGUF (`2.0 s` read); hardware ECC checked (`EDAC CE = 0`) |
-| **Power & Cooling** | Equalized `200 W / 200 W` via `z420-gpu-fanctl.service` | Eliminates `135 W / 150 W` Slot-2 straggler lag in BAR1 spin locks; holds `1645–1657 MHz` at `77–79°C` |
-| **Compiler** | CUDA `12.8` (`/mnt/samsung_storage/toolchains/cuda128`) + `gcc 13.4` | All kernels verified `stack=0`, `spill=0`, `fp16_math=0`, `mma=0`, `ld_acquire_sys=0`, `trap=0` |
-
----
-
-## Complete Optimization Sequence (Nov 15 to Dec 6, 2026)
-
-| Stage & Date | Commit(s) | Key Change | Measured Impact |
-|---|---|---|---|
-| **0. `llama.cpp` `-sm layer` Baseline (Dec 5)** | — | Layer split across Dual P6000 (1 GPU active at a time) | `10.6 tok/s` bare, `25.4 tok/s` with DFlash 2 |
-| **1. Initial `sm_61` + Ivy Bridge Port (Nov 15)** | `a46200c`, `d5ffcb4` | Emulated `__nanosleep` & `__match_any_sync` (`src/sm61_compat.cuh`); added `48 KB` `k_gdn_ch_rec61`; `-DGGML_BMI2=OFF`; verified full-24 GB BAR1 P2P stores (`0` bad words) | **`32.0 tok/s`** MTP decode (`150W / 135W`); **`21.7 tok/s`** bare `TP=2` (`100%` `300/300` logit parity) |
-| **2. `dp4a` Prefill & Page-Cached Loader (Nov 15)** | `eb638ab`, `4556032` | Native INT8 `__dp4a` tiled prefill GEMM `k_pf_q8s_dp4a` (`REG:64, sw[8][65]`); host `Q8_0` slice split (`-37%` load time); disabled `O_DIRECT` on 8 TB HDD | **`378 tok/s`** prefill (`512` tok) & **`361 tok/s`** (`8K` tok), `3.2–3.9x` faster; `2.0 s` GGUF read |
-| **3. Power Equalization, Kernel Fusion & MTP Tuning (Nov 16)** | `4a15054`, `bf78ee5`, `5a06ec0` | Symmetrical `150W/150W` cap (`+25.6%` -> `40.2 t/s`); `6x` GQA KV sharing `k_s27_attn`; fused in-place `q8_1` twins (`k_s27_merge`/`k_norm_cat`/`k_add_norm`); `T=3..4` `Q8S_R=4` register sharing (`376.2 GB/s` DRAM read = `93.8%` GP102 peak); calibrated `ROUND_MS=43.3` MTP cost model | **`44.6 -> 47.8` (`temp=0.6`) -> `50.4 tok/s` (greedy)**; `72.0 tok/s` on `code1`; `70.0%` (`14/20`) on `coding_eval_v1` |
-| **4. Native `TP=2` DFlash 2 Drafter Port (Dec 5)** | `46360a4` | Added 5-layer `Q8_0` DFlash 2 drafter (`B=8`, `taps=[6,20,34,48,62]`, `conv_k2`, `SWA=2048` full NeoX RoPE, BAR1 `k_ring3`) + `0 MiB` VRAM AVX1 CPU factorized selector (`rank=256, top_k=16`) | **`75.0 tok/s`** (`code1`, `5.76 tok/rnd`, `d=16.38 ms`); `30.7 tok/s` (`prose2`); `100%` SHA-256 parity |
-| **5. Phase 1–1D Speed Optimization & `200W/200W` (Dec 6)** | `022a5c0` | Raised cap to `200W/200W` (`1657 MHz`); async `dflash2_inject` via `h_.df_inj_ctl` + pre-cached `mask_emb`; removed duplicate `vhead_all_logits_6p2`; confidence cutoff `FNX_DF2_PCUM=0.30`; switched DFlash 2 `T=7` LM head from `FASTHEAD=256` (`81.2`) & `6p2` (`85.3`) to `q8s_gemv` (`FNX_LMHEAD_6P2=0`) | **`90.0 tok/s`** (`code1`, `5.89 tok/rnd`, `d=7.66 ms`); **`40.9 tok/s`** (`prose2`, `+33.2%`); `65%` (`13/20`) on `coding_eval_v1` (`94.8 tok/s` code turns) |
-| **6. Full-Window Penalties, `medium` Effort & `64K` Cache (Dec 6)** | `08916c0` | Fixed `PENALTY_LAST_N_DEFAULT=64 -> 4096` (`80.0% = 16/20`); set `"reasoning_effort": "medium"` clearing `xhigh` overthinking loops; added tail `dflash2_inject` + per-turn `rng()` in `src/session.cpp`; `--max-context 65536`, `--conversation-cache-mib 16384`, `FNX_KV_RESERVE_MIB=2816` | **`20/20 PASS (100.0%)`**, `17/20` natural `</think>`, **`68.3 tok/s`** end-to-end (`79.1` code / `194.6` pp), `2.76x` shorter wall time (`34.1 min`) |
+### 2. Intel Ivy Bridge (Xeon E5 v2) & Newer CPUs — NO `AVX2`, `FMA3`, `BMI2`, or `AVX-512`
+- Compiled strictly with `-march=ivybridge -mtune=ivybridge -mavx -msse4.2 -mf16c -mno-avx2 -mno-fma` (and `-DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_AVX512=OFF -DGGML_BMI2=OFF`).
+- Runs cleanly on **Intel Xeon E5-26xx v2 (Ivy Bridge-EP, 2013)** and **every newer x86-64 CPU** (Haswell/Broadwell/Skylake/Xeon Scalable/AMD Zen) with **`0` `AVX2`, `FMA3`, `BMI2`, or `AVX-512` instructions** verified by `objdump -d`.
+- **System RAM:** `Qwen4-35B-A3B` pure `Q8_0` (`~57 GB` GGUF on disk) keeps `22.3 GB` of embedding/PLE tables in host RAM (`FNX_NGRAM=ram`, zero VRAM) and places `36.7 GB` of active weights + `~160 MiB/card` `DFlash2` across GPUs — recommend `>= 32 GB` RAM (`>= 64 GB` ideal, or `FNX_NGRAM=disk` on NVMe).
 
 ---
 
-## Custom 2-GPU Pascal Architecture & Codebase Map
+## Verified Headline Performance (`2× Quadro P6000 24 GB`, `200 W / 200 W`, Pure `Q8_0`)
 
-| File | Role in the 2-GPU Pascal + DFlash 2 Build |
-|---|---|
-| `src/sm61_compat.cuh` | Pascal `sm_61` warp primitives (`__nanosleep`, `__match_any_sync`) with zero stack spills |
-| `src/gdn_prompt.cuh` | `k_gdn_ch_rec61`: 48 KB shared-memory Gated DeltaNet prompt chunk recurrence (`REG:210 STACK:0`) |
-| `src/s27_prefill.cu` | `k_pf_q8s_dp4a<BN, TC>`: `__dp4a` INT8 tiled prefill + `target_layers=[6,20,34,48,62]` DFlash tap capture |
-| `src/s27_attn.cuh`, `src/s27_engine.cu`, `src/dense.cuh` | `6x` GQA KV sharing, in-place `q8_1` twin quantization, `Q8S_R=4` register reuse, `cudaEventBlockingSync`, verify tap hooks |
-| `src/dflash2.hpp`, `src/dflash2_kernels.cuh`, `src/s27_dflash2.cu` | GGUF `Q8_0`/`F32` audit, TP=2 5-layer drafter (`~1,062 MiB/card`), causal `conv1d`, `SWA=2048` full NeoX RoPE, `FNX_DF2_PCUM=0.30` selector (`0 MiB` VRAM), async `dflash2_inject` |
-| `src/session.cpp` | Speculative sampling loop, tail `dflash2_inject(used, p)` before exit, per-turn `df_rng = rng()`, calibrated MTP fallback |
-| `tools/dflash2_unit_test.cu`, `tools/sfnx.cpp`, `tools/s27_run.cpp` | CUDA unit suite (`conv_k2`, `swa_attention` 17 & 2100, GGUF audit) + `--dflash2` CLI wiring |
-| `z420_build.sh`, `serve/sfnx-27b-dflash2-z420.json` | Reproducible CUDA `12.8` (`ARCH=61`) + Ivy Bridge build script and verified overnight `64K` serve config |
-
-![Dual Quadro P6000 VRAM Partition and Per-Round Latency](docs/charts/04_dual_p6000_vram_and_latency.png)
+| Benchmark / Workload | Verified Result | Notes |
+| :--- | :---: | :--- |
+| **Pure Code Decode (`ref/code1.bin`, `N=512`)** | **`160.0 tok/s`** | Split-`Q8S` MoE + `DFlash2` (`K=7`, `FASTHEAD=64`, `PCUM=0.45`, `+70.4%` vs legacy) |
+| **Code Edit Decode (`ref/edit1.bin`)** | **`209.2 tok/s`** | `881 tok/s` prefill (`k_pf_moe_dp4a<Q8_0>`) |
+| **Prose Decode (`ref/prose1.bin`)** | **`109.9 tok/s`** | Single-user speculative decode |
+| **Batched Multi-User Decode (`bench_step`, Split-`Q8S`)** | **`213.6` (`T=4`) / `269.9 agg tok/s` (`T=8`)** | Continuous batching (`--batch 2..8`, `2.09×` faster batched MoE step) |
+| **LiveCodeBench v5_v6 (`N=30` stratified)** | **`27/30 (90.0%)` @ `145.4 tok/s`** | `10/10` Easy, `10/10` Med, `7/10` Hard (`131K` ctx, `32K` think, `T=0.6`, `EDAC CE=0`) |
+| **AIME 2024 (`N=10`)** | **`9/10 (90.0%)` @ `155.9 tok/s`** | Peak `187.8 tok/s` (`2.65×` vs 27B Dense) |
+| **`coding_eval_v1` (`N=20`)** | **`15/20 (75.0%)` @ `121.9 tok/s`** | Peak `160.6 tok/s`, `1,013.7 tok/s` prefill (`think_temperature=0.6`) |
+| **Numerical & Hardware Integrity** | **`cos = 1.00000000`** | `0 B` kernel stack/spills, `sm_61` ONLY (`mma=0`, `f16x2=0`), `0` AVX2/FMA/BMI2, `EDAC CE=0` |
 
 ---
 
-## Build, Verification Gates & Running
+## Quick Start
 
+### 1. Build the Multi-GPU Race Engine (Headless — Zero GTK3 Required)
 ```bash
-# 1. Build 2-GPU Pascal sm_61 binaries (CUDA 12.8 + Ivy Bridge)
-cd /mnt/storage_8tb_linux/python_projects/sfnx-sm61
-./z420_build.sh bin/sfnx bin/s27_run bin/dflash2_unit_test bin/s27_ring_test
+# Default: 2-GPU Pascal GP102 (sm_61) + Intel Ivy Bridge (Xeon E5 v2+)
+./build_race.sh
 
-# 2. Run unit & BAR1 peer-to-peer ring verification
-./bin/dflash2_unit_test
-FNX_SKIP_BAR1_CHECK=1 ./bin/s27_ring_test
+# 4-GPU GP102 (e.g. 4x P6000, 4x P40, 4x GTX 1080 Ti, 4x Titan Xp)
+FNX_NCARD=4 ./build_race.sh
 
-# 3. Serve Qwen3.8-27B-Q8_0 + DFlash 2 (65,536 ctx, 16 GiB KV cache, pln=4096, medium effort)
-/mnt/storage_8tb_linux/python_projects/venvs/gbench/bin/python -m front.server \
-  --engine sfnx --config serve/sfnx-27b-dflash2-z420.json --host 127.0.0.1 --port 8098
+# 8-GPU GP102
+FNX_NCARD=8 ./build_race.sh
+
+# Optional: also compile the standalone native Linux GTK3 desktop GUI (bin/sfnx-gui)
+./build_race.sh --with-gui
 ```
 
-Verified Build & Safety Gates:
-- `Gate 1A/1B`: Zero build warnings in DFlash 2 / `session.cpp`; `!FNX_27B` (`-DFNX_27B=0`) compiles cleanly.
-- `Gate 2 PTX / Host ISA`: `18` `k_df_*` kernels show `fp16_math=0, mma=0, ld_acquire_sys=0, trap=0, dp4a=320, stack=0, spill=0`; `objdump -d bin/s27_run` shows `0` `AVX2/FMA3/BMI2` instructions.
-- `Gate 3/4`: `4/4` CUDA unit tests PASS; `s27_ring_test: ok`; `252 passed, 469 subtests passed` in `front/` pytest (`test_context_overflow.py`, `test_request_accounting.py`, `test_server.py`); `EDAC CE = 0`.
+### 2. Run the Race Server (Browser UI + OpenAI & Anthropic APIs)
+Place your `Qwen4-35B-A3B` pure `Q8_0` GGUF and `DFlash2-Q8_0` drafter GGUF under `models/Qwen4-35B-A3B-Q8_0/` (or update paths in the JSON config):
+
+```bash
+# Mode A: Peak Solo-User Speed (DFlash2 K=7, 160-209 tok/s, queued multi-client KV reuse)
+python -m front.server --engine sfnx \
+  --config serve/sfnx-qwen4-35b-race-2gpu.json \
+  --host 127.0.0.1 --port 8099
+
+# Mode B: True Concurrent Multi-User Batching (up to 8 parallel users; omit --dflash2)
+python -m front.server --engine sfnx \
+  --config serve/sfnx-qwen4-35b-race-2gpu-batch4.json \
+  --host 0.0.0.0 --port 8099 --api-key "change-me"
+```
+
+### 3. Connect Clients (Browser, LAN Devices, APIs, or Optional Linux GUI)
+- **Built-In Browser Chat UI:** Open `http://127.0.0.1:8099/` (or `http://<LAN-IP>:8099/` from other devices).
+- **Live Multi-GPU & Slot Monitor:** Open `http://127.0.0.1:8099/monitor`.
+- **OpenAI & Anthropic APIs:** `http://127.0.0.1:8099/v1/chat/completions`, `/v1/messages`, `/v1/responses`.
+- **Optional Standalone Linux GTK3 GUI:**
+  ```bash
+  make -C gui race-gui
+  ./bin/sfnx-gui --host 127.0.0.1 --port 8099
+  ```
+  - Zero Electron, zero Node.js, zero `libgtk-3-dev` headers required; links directly to system `libgtk-3.so.0`.
+  - Streams `<think>` reasoning + tokens live, shows real-time `tok/s` and multi-GPU `nvidia-smi` telemetry, and works concurrently alongside browser tabs.
 
 ---
 
-## Documentation Index
+## Repository Map
 
-- **Complete 2-GPU Engineering Report (with all tables & charts):** [docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md](docs/QWEN_3_8_27B_DENSE_SFNX_DFLASH2_ENGINEERING_REPORT.md)
-- **Z420 Development Trail Learnings:** [.trail/learnings/](.trail/learnings/)
-- **Upstream `johnfink8/sfnx` Reference Docs (V100 Baseline Only):** [docs/design.md](docs/design.md), [docs/memory.md](docs/memory.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/verification.md](docs/verification.md), [docs/config.md](docs/config.md)
+| Path | Description |
+| :--- | :--- |
+| `src/moe_q8s.cuh`, `src/moe_mma.cuh`, `src/engine.cu` | Pascal `sm_61` Split-`Q8S` `__dp4a` MoE decode/prefill & shared-expert fusion |
+| `src/card_split.hpp`, `src/card_check.hpp` | Multi-GPU TP sharding (`2 / 4 / 8` GPUs for `qwen4_35b`) & BAR1/arch verification |
+| `src/dflash2.hpp`, `src/dflash2_kernels.cuh`, `src/s27_dflash2.cu` | Native multi-GPU `DFlash2` (`K=7`) speculative drafter |
+| `front/server.py`, `front/web/` | Multi-threaded OpenAI/Anthropic server + built-in Browser Chat UI & Live Monitor |
+| `gui/sfnx_gui.cpp`, `gui/Makefile` | **Optional** portable native C++17/GTK3 Linux desktop GUI (`bin/sfnx-gui`) |
+| `build_race.sh` | Portable Linux multi-GPU Race build script (`ARCH=61`, `FNX_NCARD=2|4|8`, optional `--with-gui`) |
+| `serve/sfnx-qwen4-35b-race-*.json` | Portable 2-GPU DFlash2, 2-GPU `--batch 4` concurrent multi-user, and 4-GPU configs |
+| `docs/MULTI_GPU_AND_MULTI_CLIENT_GUIDE.md` | GP102 (P6000/P40/1080 Ti) sizing, multi-GPU setup & browser multi-client guide |
+| `docs/QWEN4_35B_SFNX_DFLASH2_Z420_DOSSIER.md` | Full engineering dossier, kernel telemetry & benchmark methodology |
+| `results/` | Raw reproducible benchmark JSONs (`coding_eval_v1`, `AIME 2024`, `LiveCodeBench v5_v6`) |
