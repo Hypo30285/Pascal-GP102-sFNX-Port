@@ -2,7 +2,7 @@
  "exe": "bin/sfnx",
  "args": [
   "--native",
-  "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "models/Qwen4-35B-A3B-Uncensored-Q8_0-Z420/Qwen4-35B-A3B-Uncensored-Q8_0-Z420-00001-of-00002.gguf",
   "--max-context",
   "131072",
   "--lookup",

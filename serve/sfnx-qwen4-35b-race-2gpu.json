@@ -2,9 +2,9 @@
  "exe": "bin/sfnx",
  "args": [
   "--native",
-  "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "models/Qwen4-35B-A3B-Uncensored-Q8_0-Z420/Qwen4-35B-A3B-Uncensored-Q8_0-Z420-00001-of-00002.gguf",
   "--dflash2",
-  "models/Qwen4-35B-A3B-Q8_0/dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
+  "models/Qwen4-35B-A3B-Uncensored-Q8_0-Z420/dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
   "--max-context",
   "131072",
   "--spec",

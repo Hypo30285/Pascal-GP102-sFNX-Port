@@ -4,6 +4,7 @@
 
 **Pascal `GP102` Die-Optimized (`sm_61`, Zero Tensor Cores) Multi-GPU Tensor-Parallel (`2 / 4 / 8` GPUs) Inference Engine for NVIDIA Quadro P6000, Tesla P40, GTX 1080 Ti & Titan Xp — with Built-In Multi-Client Browser UI, OpenAI/Anthropic APIs, and Optional Native Linux GTK3 GUI.**
 
+- **Pascal `GP102` Audited Pure `Q8_0` + `DFlash2` Weights (Hugging Face):** [Beer-Gut-Boomer/Qwen4-35B-A3B-Uncensored-Q8_0-Pascal-GP102-GGUF](https://huggingface.co/Beer-Gut-Boomer/Qwen4-35B-A3B-Uncensored-Q8_0-Pascal-GP102-GGUF) (`100%` `Q8_0` + `F32`, zero `BF16`/`FP16`/`IQ*`, includes matching `DFlash2-Q8_0` drafter & `SHA256SUMS`)
 - **Full Multi-GPU & Multi-Client Guide:** [docs/MULTI_GPU_AND_MULTI_CLIENT_GUIDE.md](docs/MULTI_GPU_AND_MULTI_CLIENT_GUIDE.md)
 - **Complete Benchmark & Engineering Dossier:** [docs/QWEN4_35B_SFNX_DFLASH2_Z420_DOSSIER.md](docs/QWEN4_35B_SFNX_DFLASH2_Z420_DOSSIER.md)
 - **Upstream Credit:** Derived from **[johnfink8/sfnx](https://github.com/johnfink8/sfnx)** (base commit `9808733`). Full credit for the core `sFNX` tensor-parallel engine, PCIe BAR1 P2P store ring (`k_ring3`), CUDA-graphed Gated DeltaNet + GQA hybrid trunk, continuous multi-slot batching scheduler, and `front/` OpenAI/Anthropic + Browser UI server belongs to **John Fink (`@johnfink8`)**. All Pascal `GP102` (`sm_61`) Split-`Q8S` MoE kernels, `__dp4a` prefill GEMMs, `DFlash2` `TP=2` speculative engine, Intel Ivy Bridge (Xeon v2+) host adaptations, and optional native GTK3 desktop GUI were built and verified on Dual Quadro P6000 hardware.
@@ -62,9 +63,15 @@ FNX_NCARD=8 ./build_race.sh
 ./build_race.sh --with-gui
 ```
 
-### 2. Run the Race Server (Browser UI + OpenAI & Anthropic APIs)
-Place your `Qwen4-35B-A3B` pure `Q8_0` GGUF and `DFlash2-Q8_0` drafter GGUF under `models/Qwen4-35B-A3B-Q8_0/` (or update paths in the JSON config):
+### 2. Download the Pascal `GP102` Pure `Q8_0` + `DFlash2` Weights & Run the Race Server
+Download the pre-audited Pascal `sm_61`-clean pure `Q8_0` + `F32` weights (`57 GB` main shards + `412 MB` `DFlash2-Q8_0` drafter; zero `BF16`/`FP16`/`IQ*`) directly from Hugging Face:
+```bash
+hf download Beer-Gut-Boomer/Qwen4-35B-A3B-Uncensored-Q8_0-Pascal-GP102-GGUF \
+  --local-dir models/Qwen4-35B-A3B-Uncensored-Q8_0-Z420
+(cd models/Qwen4-35B-A3B-Uncensored-Q8_0-Z420 && sha256sum -c SHA256SUMS)
+```
 
+Then start the multi-GPU Race server (with built-in Browser UI + OpenAI/Anthropic APIs):
 ```bash
 # Mode A: Peak Solo-User Speed (DFlash2 K=7, 160-209 tok/s, queued multi-client KV reuse)
 python -m front.server --engine sfnx \
