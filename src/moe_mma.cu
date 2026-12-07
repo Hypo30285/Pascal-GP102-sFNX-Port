@@ -41,7 +41,7 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_c
 }
 
 void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, A.q8_split};
     if (w.ncols % 32) throw std::runtime_error("moe_mma: columns not in units of 32");
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {

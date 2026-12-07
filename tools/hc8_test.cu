@@ -287,28 +287,58 @@ int main(int argc, char** argv) {
     const char* prefixes[4] = {"blk.0.hc_attn_", "blk.0.hc_ffn_", "blk.1.hc_attn_", "blk.1.hc_ffn_"};
     for (const char* pfx : prefixes) {
         const fnx::Tensor& tn = g.t(std::string(pfx) + "norm.weight");
-        const fnx::Tensor& td = g.t(std::string(pfx) + "down.weight");
         const fnx::Tensor& tu = g.t(std::string(pfx) + "up.weight");
-        const fnx::Tensor& ti = g.t(std::string(pfx) + "inject.weight");
-        if (ti.ne[0] != fnx::D || ti.ne[1] != fnx::HC) {
-            std::fprintf(stderr, "Unexpected %sinject.weight shape (%lld x %lld)\n",
-                         pfx, (long long) ti.ne[0], (long long) ti.ne[1]);
-            return 1;
-        }
         const std::vector<float> wn = tensor_to_f32(tn);
         std::vector<int8_t> wd_q, wu_q, wi_q;
         std::vector<uint16_t> wd_d, wu_d, wi_d;
-        tensor_to_q8s(td, wd_q, wd_d);
+        std::vector<float> winj_f32;
+        uint32_t inj_type = 0;
+        int64_t inj_ne0 = 0, inj_ne1 = 0;
+        const std::string di_name = std::string(pfx) + "down_inject.weight";
+        if (const fnx::Tensor* tdi_p = g.find(di_name)) {
+            const fnx::Tensor& tdi = *tdi_p;
+            if (tdi.ne[0] != fnx::D || tdi.ne[1] != fnx::LR + fnx::HC) {
+                std::fprintf(stderr, "Unexpected %s shape (%lld x %lld)\n",
+                             di_name.c_str(), (long long) tdi.ne[0], (long long) tdi.ne[1]);
+                return 1;
+            }
+            std::vector<int8_t> all_q;
+            std::vector<uint16_t> all_d;
+            tensor_to_q8s(tdi, all_q, all_d);
+            const size_t split_q = static_cast<size_t>(fnx::LR) * fnx::D;
+            const size_t split_d = split_q / 32;
+            wd_q.assign(all_q.begin(), all_q.begin() + split_q);
+            wd_d.assign(all_d.begin(), all_d.begin() + split_d);
+            wi_q.assign(all_q.begin() + split_q, all_q.end());
+            wi_d.assign(all_d.begin() + split_d, all_d.end());
+            const std::vector<float> all_f32 = tensor_to_f32(tdi);
+            winj_f32.assign(all_f32.begin() + split_q, all_f32.end());
+            inj_type = tdi.type;
+            inj_ne0 = tdi.ne[0];
+            inj_ne1 = fnx::HC;
+        } else {
+            const fnx::Tensor& td = g.t(std::string(pfx) + "down.weight");
+            const fnx::Tensor& ti = g.t(std::string(pfx) + "inject.weight");
+            if (ti.ne[0] != fnx::D || ti.ne[1] != fnx::HC) {
+                std::fprintf(stderr, "Unexpected %sinject.weight shape (%lld x %lld)\n",
+                             pfx, (long long) ti.ne[0], (long long) ti.ne[1]);
+                return 1;
+            }
+            tensor_to_q8s(td, wd_q, wd_d);
+            winj_f32 = tensor_to_f32(ti);
+            quantize_q8s(winj_f32, wi_q, wi_d);
+            inj_type = ti.type;
+            inj_ne0 = ti.ne[0];
+            inj_ne1 = ti.ne[1];
+        }
         tensor_to_q8s(tu, wu_q, wu_d);
-        const std::vector<float> winj_f32 = tensor_to_f32(ti);
-        quantize_q8s(winj_f32, wi_q, wi_d);
 
         const std::vector<float> wd_f32 = deq_q8s(wd_q, wd_d);
         const std::vector<float> wu_f32 = deq_q8s(wu_q, wu_d);
         const std::vector<float> winj_hc8 = deq_q8s(wi_q, wi_d);
         const Metrics w_m = compare_vec(winj_f32.data(), winj_hc8.data(), winj_f32.size());
         std::printf("\n[%s] inject.weight type=%u dims=(%lld,%lld) -> hc8 weight cos=%.6f max_abs=%.6f\n",
-                    pfx, ti.type, (long long) ti.ne[0], (long long) ti.ne[1], w_m.cosine, w_m.max_abs);
+                    pfx, inj_type, (long long) inj_ne0, (long long) inj_ne1, w_m.cosine, w_m.max_abs);
 
         ck(cudaMemcpy(d_wn, wn.data(), wn.size() * sizeof(float), cudaMemcpyHostToDevice), "copy d_wn");
         DevQ8S dev_wd, dev_wu, dev_wi;

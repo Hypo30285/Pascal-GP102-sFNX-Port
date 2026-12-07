@@ -14,7 +14,7 @@
 
 namespace fnx {
 
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
 
 namespace {
 
@@ -154,12 +154,16 @@ float df_q80_dot_f32(const uint8_t* row, const float* cond, int rank) {
 
 void df_ring_sum(CardBuf& b, float* x, int T, const int* ctl, int call) {
     ring_call_check(call, "df_ring_sum");
+#if FNX_27B
     if (b.ring32) {
         ring_sum(b.ring, x, T, (const unsigned*) (ctl + 1), call, b.st);
         return;
     }
     k_ring3<<<R3_BLOCKS, 256, 0, b.st>>>(b.r3, x, T, (const unsigned*) (ctl + 1), call);
     ck(cudaGetLastError(), "dflash2 k_ring3");
+#else
+    ring_sum(b.ring, x, T, (const unsigned*) (ctl + 1), call, b.st);
+#endif
 }
 
 }  // namespace
@@ -168,16 +172,19 @@ DFlash2::DFlash2(const Model& m, const std::string& gguf_path) : g(gguf_path, fa
     if (g.s("general.architecture") != "dflash")
         throw std::runtime_error("dflash2: expected general.architecture='dflash', got '" + g.s("general.architecture") + "'");
     if (DF_NQH % NCARD != 0 || DF_NKVH % NCARD != 0)
-        throw std::runtime_error("dflash2: FNX_NCARD must divide 32 and 8 evenly (2 or 4)");
+        throw std::runtime_error("dflash2: FNX_NCARD must divide " + std::to_string(DF_NQH) + " and " +
+                                 std::to_string(DF_NKVH) + " evenly");
 
     n_layer = (int) g.i("dflash.block_count");
     if (n_layer < 1 || n_layer > DF_NL_MAX)
         throw std::runtime_error("dflash2: unsupported block_count " + std::to_string(n_layer));
     if ((int) g.i("dflash.embedding_length") != N || (int) g.i("dflash.feed_forward_length") != FFD)
-        throw std::runtime_error("dflash2: embedding/FFN dimension mismatch vs 27B target");
+        throw std::runtime_error("dflash2: embedding/FFN dimension mismatch vs target (" + std::to_string(N) +
+                                 "/" + std::to_string(FFD) + ")");
     if ((int) g.i("dflash.attention.head_count") != DF_NQH || (int) g.i("dflash.attention.head_count_kv") != DF_NKVH ||
         (int) g.i("dflash.attention.key_length") != DF_HD || (int) g.i("dflash.attention.value_length") != DF_HD)
-        throw std::runtime_error("dflash2: attention geometry mismatch (expect 32Q/8KV, HD=128)");
+        throw std::runtime_error("dflash2: attention geometry mismatch (expect " + std::to_string(DF_NQH) + "Q/" +
+                                 std::to_string(DF_NKVH) + "KV, HD=" + std::to_string(DF_HD) + ")");
 
     block_size = (int) g.i("dflash.block_size");
     if (block_size < 2 || block_size > MAXT)
@@ -201,7 +208,6 @@ DFlash2::DFlash2(const Model& m, const std::string& gguf_path) : g(gguf_path, fa
     softcap = g.has("dflash.final_logit_softcapping") ? (float) g.num("dflash.final_logit_softcapping") : 0.0f;
     softcap_post = g.has("dflash.selector_softcap_after_correction") && g.i("dflash.selector_softcap_after_correction") != 0;
     causal = g.has("dflash.attention.causal") && g.i("dflash.attention.causal") != 0;
-    if (causal) throw std::runtime_error("dflash2: expected non-causal block attention");
 
     p_min = (float) env_num("FNX_DF2_PMIN", 0.0);
     p_cum_min = (float) env_num("FNX_DF2_PCUM", 0.30);
@@ -282,9 +288,10 @@ DFlash2::DFlash2(const Model& m, const std::string& gguf_path) : g(gguf_path, fa
             dl.wkv.s.q = dl.wqkv.s.q + (size_t) (DF_NQ * DF_HD) * N;
             dl.wkv.s.d = dl.wqkv.s.d + (size_t) (DF_NQ * DF_HD) * (N / 32);
 
+            const int fd0 = df_fd_lo(NCARD, c), fd1 = df_fd_lo(NCARD, c + 1);
             dl.wo = up.q8_cols(T("attn_output.weight"), q_lo, q_hi);
-            dl.ffn_gu = up.q8_rows2(T("ffn_gate.weight"), cw.fd0, cw.fd1, T("ffn_up.weight"), cw.fd0, cw.fd1);
-            dl.ffn_down = up.q8_cols(T("ffn_down.weight"), cw.fd0, cw.fd1);
+            dl.ffn_gu = up.q8_rows2(T("ffn_gate.weight"), fd0, fd1, T("ffn_up.weight"), fd0, fd1);
+            dl.ffn_down = up.q8_cols(T("ffn_down.weight"), fd0, fd1);
         }
 
         size_t fr1 = 0, tot1 = 0;
@@ -292,7 +299,8 @@ DFlash2::DFlash2(const Model& m, const std::string& gguf_path) : g(gguf_path, fa
         if (c == 0) vram_card0 = (fr0 > fr1 ? fr0 - fr1 : 0) >> 20;
     }
 
-    std::fprintf(stderr, "27b: dflash2 loaded (%d layers, B=%d, SWA=%d, taps=[", n_layer, block_size, swa_window);
+    std::fprintf(stderr, "dflash2: loaded (%d layers, B=%d, SWA=%d, causal=%d, taps=[", n_layer, block_size, swa_window,
+                 (int) causal);
     for (size_t i = 0; i < target_layers.size(); ++i)
         std::fprintf(stderr, "%s%d", i ? "," : "", target_layers[i]);
     std::fprintf(stderr, "], ~%zu MiB/card, CPU selector 0 MiB VRAM)\n", vram_card0);
@@ -409,8 +417,7 @@ void Engine::dflash2_attach(const DFlash2& df) {
 
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
-        const CardW& w = m_.cards[c];
-        const int ffs = w.fd1 - w.fd0;
+        const int ffs = df_fd_lo(NCARD, c + 1) - df_fd_lo(NCARD, c);
         ck(cudaSetDevice(b.dev), "dflash2 attach set");
 
         DFlash2Buf* db = new DFlash2Buf();
@@ -585,7 +592,8 @@ void Engine::dflash2_enqueue_draft(int B, int n_draft) {
             q8s_gemv(L.wqkv.s, DF_QKV, N, db.xq, db.qkv, DF_QKV, B, b.st);
             k_df_blk_prep<<<dim3(DF_NQ + 2 * DF_NKV, B), DF_HD, 0, b.st>>>(db.qkv, L.q_norm, L.k_norm, db.blk_kv, db.ctl, eps, rope_base);
             __half* kv_layer = b.df_kv + (size_t) dl * DF_KV_CAP * (2 * DF_NKV * DF_HD);
-            k_df_attn<<<dim3(DF_ASPLIT, B, DF_NKV), 128, 0, b.st>>>(db.qkv, kv_layer, db.blk_kv, db.ctl, B, df_->swa_window, db.apart);
+            k_df_attn<<<dim3(DF_ASPLIT, B, DF_NKV), 128, 0, b.st>>>(db.qkv, kv_layer, db.blk_kv, db.ctl, B, df_->swa_window,
+                                                                    df_->causal, db.apart);
             k_df_attn_merge_q8<<<dim3(B, DF_NQ), DF_HD, 0, b.st>>>(db.apart, db.atq, db.atd);
             q8s_gemv(L.wo.s, N, DF_NQ * DF_HD, db.aq, db.bo, N, B, b.st);
             df_ring_sum(b, db.bo, B, db.ctl, 2 * dl);
@@ -594,9 +602,8 @@ void Engine::dflash2_enqueue_draft(int B, int n_draft) {
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& b = *cb_[c];
             DFlash2Buf& db = *b.df;
-            const CardW& w = m_.cards[c];
             const DFlash2LayerW& L = df_->cards[c].L[dl];
-            const int ffs = w.fd1 - w.fd0;
+            const int ffs = df_fd_lo(NCARD, c + 1) - df_fd_lo(NCARD, c);
             ck(cudaSetDevice(b.dev), "df_draft ffn set");
 
             k_df_rms_norm_q8<<<B, 1024, 0, b.st>>>(db.R, L.ffn_norm, db.norm, db.xtq, db.xtd, eps, 0);
@@ -689,7 +696,7 @@ void Engine::dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_draft
                            cudaMemcpyDeviceToHost, b.st), "df_draft tk_v");
         ck(cudaMemcpyAsync(h_.mtp_tk_i + (size_t) c * MAXT * TOPK_N, db.tk_i, (size_t) n_draft * TOPK_N * sizeof(int),
                            cudaMemcpyDeviceToHost, b.st), "df_draft tk_i");
-        ck(cudaMemcpyAsync(&h_.err[c], b.err, sizeof(unsigned), cudaMemcpyDeviceToHost, b.st), "df_draft r3 err");
+        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), sizeof(unsigned), cudaMemcpyDeviceToHost, b.st), "df_draft r3 err");
         ck(cudaMemcpyAsync(&h_.mtp_tk_err[c], db.tk_err, sizeof(unsigned), cudaMemcpyDeviceToHost, b.st), "df_draft tk err");
         if (c == 0) {
             ck(cudaMemcpyAsync(gate_host, db.gate, (size_t) n_draft * df_->selector_rank * sizeof(float),
@@ -733,6 +740,6 @@ void Engine::dflash2_draft(int pos0, int anchor_tok, std::vector<int>& out_draft
     last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-#endif  // FNX_27B
+#endif  // FNX_27B || FNX_Q4_35B
 
 }  // namespace fnx

@@ -8,6 +8,9 @@
 // histories, the PLE history, the QSA keys, and with the draft layer attached its K/V and QSA keys too (the draft layer
 // over the chunk's final residuals in windows of MAXT rows).
 #include "pf_common.cuh"
+#if FNX_Q4_35B
+#include "dflash2_kernels.cuh"
+#endif
 #include "engine.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
@@ -387,6 +390,11 @@ struct Engine::Pf {
     // FNX_CPU_EXPERTS=1: static resident VRAM pointers (D2H-copied once in prefill_stages) and current table mode
     std::vector<const char*> res_gu, res_dn;
     int cpu_table_mode = 0;           // 0: unbuilt, 1: in-place UVA, 2: staged into stage[l & 1] + overflow UVA
+#if FNX_Q4_35B
+    size_t df_cap = 0;
+    float* df_enc[Engine::PF_PASS] = {};
+    __half* df_tmp16 = nullptr;
+#endif
 };
 
 namespace {
@@ -546,10 +554,10 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
     }
 }
 // out = W . xh for a split-layout Q8_0 matrix (dp4a on sm_61 by default; dequantized to f16 for cuBLAS otherwise)
-void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
+void pf_dense_f16(Engine::Pf& p, const Q8S& w, int rows, int cols, const __half* xh, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (use_pf_dp4a()) {
-        pf_q8s_dp4a(p, w, rows, cols, p.xh, C, out, ldo, s);
+        pf_q8s_dp4a(p, w, rows, cols, xh, C, out, ldo, s);
         return;
     }
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
@@ -558,8 +566,11 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
         k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, p.wh);
-        pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
+        pf_gemm(p, p.wh, nr, cols, xh, C, out + r0, ldo, s);
     }
+}
+void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
+    pf_dense_f16(p, w, rows, cols, p.xh, C, out, ldo, s);
 }
 // the same from x (f32, C rows of cols), converted into p.xh first
 void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
@@ -1041,6 +1052,22 @@ void Engine::prefill_draft(int C, int set) {
     }
 }
 
+#if FNX_Q4_35B
+void Engine::dflash2_prefill_alloc() {
+    if (!df_ || pf_.empty() || pf_[0]->df_tmp16) return;
+    const size_t cap = (size_t) std::min(pf_c_, df_->swa_window);
+    for (int c = 0; c < NCARD; ++c) {
+        Pf& p = *pf_[(size_t) c];
+        ckc(cudaSetDevice(p.dev), "dflash2 prefill alloc set");
+        pf_card_bytes = 0;
+        p.df_cap = cap;
+        for (int k = 0; k < p.pass; ++k) p.df_enc[k] = palloc<float>(cap * N);
+        p.df_tmp16 = palloc<__half>(cap * N);
+        ckc(cudaDeviceSynchronize(), "dflash2 prefill alloc sync");
+    }
+}
+#endif
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
@@ -1088,12 +1115,18 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             i += c.tokens.size();
         }
     };
+    const int df_keep_from =
+#if FNX_Q4_35B
+        df_ ? std::max(0, pos_ + (int) nt - df_->swa_window) : INT32_MAX;
+#else
+        INT32_MAX;
+#endif
     std::vector<PfChunk> ch = chunks_of(0, 0, first);
     embed(0, ch);
     for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
         grown = std::min(per, 2 * span);
         std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
-        prefill_pass(ch, staging, [&] { embed(i + span, next); });
+        prefill_pass(ch, staging, [&] { embed(i + span, next); }, df_keep_from);
         size_t e = i;
         for (const PfChunk& c : ch) {
             e += c.tokens.size();
@@ -1103,7 +1136,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     }
 }
 
-void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
+void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between,
+                          int df_keep_from) {
+#if !FNX_Q4_35B
+    (void) df_keep_from;
+#endif
     const auto t_pass = std::chrono::steady_clock::now();
     const int nk = (int) chunks.size();
     int rows = 0;
@@ -1304,6 +1341,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                            p.inj_a, C, s);
+#if FNX_Q4_35B
+                if (df_ && df_->tap_slot[l] >= 0 && pos0[(size_t) j] + C > df_keep_from) {
+                    const int slot = df_->tap_slot[l];
+                    const int r0 = std::max(0, df_keep_from - pos0[(size_t) j]);
+                    const int ck_rows = C - r0;
+                    if ((size_t) ck_rows > p.df_cap) throw std::runtime_error("prefill: df_cap exceeded");
+                    pf_dense_f16(p, df_->cards[c].fc_slices[slot].s, N, N, p.xh + (size_t) r0 * N, ck_rows,
+                                 slot == 0 ? p.df_enc[j] : p.up32, N, s);
+                    if (slot > 0)
+                        k_df_add_inplace<<<grid_for((size_t) ck_rows * N), 256, 0, s>>>(p.df_enc[j], p.up32, (size_t) ck_rows * N);
+                }
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
@@ -1419,6 +1468,27 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
     }
+#if FNX_Q4_35B
+    if (df_)
+        for (int j = 0; j < nk; ++j) {
+            if (pos0[(size_t) j] + (int) chunks[(size_t) j].tokens.size() <= df_keep_from) continue;
+            use(j);
+            const int r0 = std::max(0, df_keep_from - pos0[(size_t) j]);
+            const int ck_rows = C - r0;
+            each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                cudaStream_t s = b.st;
+                k_df_rms_norm_q8<<<ck_rows, 1024, 0, s>>>(p.df_enc[j], df_->cards[c].enc_norm, p.up32, nullptr, nullptr, df_->eps, 0);
+                k_df_f32_to_f16<<<grid_for((size_t) ck_rows * N), 256, 0, s>>>(p.up32, p.df_tmp16, (size_t) ck_rows * N);
+                for (int dl = 0; dl < df_->n_layer; ++dl) {
+                    pf_dense_f16(p, df_->cards[c].L[dl].wkv.s, 2 * DF_NKV * DF_HD, N, p.df_tmp16, ck_rows, p.up32, 2 * DF_NKV * DF_HD, s);
+                    __half* kv_layer = b.df_kv + (size_t) dl * DF_KV_CAP * (2 * DF_NKV * DF_HD);
+                    k_df_inject_kv<<<dim3(2 * DF_NKV, ck_rows), DF_HD, 0, s>>>(
+                        p.up32, df_->cards[c].L[dl].k_norm, kv_layer, nullptr, pos0[(size_t) j] + r0, df_->eps, df_->rope_base);
+                }
+                ckc(cudaGetLastError(), "dflash2 (prompt)");
+            });
+        }
+#endif
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
     if (mtp_ && !draft8)
         for (int j = 0; j < nk; ++j) {

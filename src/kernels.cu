@@ -185,6 +185,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #include "moe.cuh"
 #include "moe_q4k.cuh"
 #include "moe_q6k.cuh"
+#include "moe_q8s.cuh"
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -2065,7 +2066,7 @@ namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
             void* st, int tt = 0) {
     const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, A.q8_split};
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
@@ -2079,7 +2080,14 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
         case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q8_0: moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q8_0:
+            if (A.q8_split) {
+                if (down) dn_q8s_launch(T, w, jobs, njobs, njobs_max, (const float*) in, (float*) out, s);
+                else gu_q8s_launch(T, w, jobs, njobs, njobs_max, in, (float*) out, s);
+            } else {
+                moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            }
+            break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down" : "moe_gate_up");
@@ -2109,23 +2117,25 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st);
         return;
     }
-    if (A.type != T_Q4_K && A.type != T_Q6_K)
-        throw std::runtime_error("moe_gate_up: the shared expert rides only in the Q4_K/Q6_K experts' launch");
+    if (A.type != T_Q4_K && A.type != T_Q6_K && !(A.type == T_Q8_0 && A.q8_split))
+        throw std::runtime_error("moe_gate_up: the shared expert rides only in the Q4_K/Q6_K/split-Q8_0 experts' launch");
     if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
     ShexpDown sd;
     for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
     sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, A.q8_split};
     if (A.type == T_Q4_K)
         gu_q4k_launch(njobs_max / TOPK, w, jobs, njobs, njobs_max, (const block_q8_1*) xq, gu, (cudaStream_t) st, sd);
-    else
+    else if (A.type == T_Q6_K)
         gu_q6k_launch(njobs_max / TOPK, w, jobs, njobs, njobs_max, (const block_q8_1*) xq, gu, (cudaStream_t) st, sd);
+    else
+        gu_q8s_launch(njobs_max / TOPK, w, jobs, njobs, njobs_max, xq, gu, (cudaStream_t) st, sd);
     ck_launch("moe_gate_up (with the shared expert)");
 }
 namespace {
 void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
                 void* st) {
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, A.q8_split};
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
@@ -2145,7 +2155,14 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_Q5_K: moe_launch_big<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q5_1: moe_launch_big<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q8_0: moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q8_0:
+            if (A.q8_split) {
+                if (down) dn_q8s_launch_big(w, jobs, njobs, njobs_cap, (const float*) in, (float*) out, s);
+                else gu_q8s_launch_big(w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            } else {
+                moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            }
+            break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");

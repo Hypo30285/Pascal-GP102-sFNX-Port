@@ -90,7 +90,7 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
     void dflash2_attach(const DFlash2& df);
     bool has_dflash2() const { return df_ != nullptr; }
     int dflash2_max_drafts() const;
@@ -329,7 +329,7 @@ private:
     } rows_pending_;
     void mtp_enqueue(int T);
     const Mtp* mtp_ = nullptr;
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
     const DFlash2* df_ = nullptr;
     void dflash2_prefill_alloc();
     void dflash2_enqueue_inject(int T);
@@ -352,7 +352,8 @@ private:
         std::vector<int> tokens;
         int after, set;
     };
-    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
+    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between,
+                      int df_keep_from = INT32_MAX);
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};

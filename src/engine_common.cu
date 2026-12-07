@@ -255,7 +255,7 @@ void Engine::warm_graphs() {
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
     if (df_) {
         verify(std::vector<int>{tok});
         commit(1);
@@ -335,7 +335,7 @@ Engine::~Engine() {
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
         if (b->df_graph.exec) cudaGraphExecDestroy(b->df_graph.exec);
         for (CardBuf::GraphSlot& s : b->df_inj_graphs)
             if (s.exec) cudaGraphExecDestroy(s.exec);

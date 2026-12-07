@@ -68,7 +68,7 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
@@ -90,7 +90,7 @@ private:
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
     std::map<std::string, std::vector<std::string>> str_arrays_;
 #endif
     std::set<std::string> keys_;
@@ -124,6 +124,7 @@ public:
     Stager(const Stager&) = delete;
     Stager& operator=(const Stager&) = delete;
     const Tensor& t(int group, const std::string& name);   // waits until the group is read; throws after abort()
+    bool has(const std::string& name) const { return g_.find(name) != nullptr; }
     void done(int group);
     void abort(const std::string& why);                    // a consumer failed: wakes and ends everything
     // what was read: from the disk / from the page cache, bytes, and the seconds the reads took (reading only)

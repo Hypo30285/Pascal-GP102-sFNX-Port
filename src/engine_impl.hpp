@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "dflash2.hpp"
 #include "kernels.hpp"
 #include "kq_avx1.hpp"
 #include "model.hpp"
@@ -26,6 +27,9 @@ struct LaneDev {
     int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
     int* mrope_buf = nullptr;         // the lane's rotary table ([max_ctx][3]), made at its first image
     int* mrope = nullptr;             // mrope_buf while its sequence holds an image, else null (rotary position = cell)
+#if FNX_Q4_35B
+    __half* df_kv = nullptr;          // DFlash2 circular SWA KV buffer [df_n_layer][DF_KV_CAP][2][DF_NKV][DF_HD]
+#endif
 };
 
 struct CardBuf {
@@ -128,6 +132,13 @@ struct CardBuf {
     float* probe_logits = nullptr;
     int* probe_guess = nullptr;
     unsigned long long* probe_cnt = nullptr;
+#if FNX_Q4_35B
+    DFlash2Buf* df = nullptr;
+    __half* df_kv = nullptr;
+    size_t df_kv_bytes = 0;
+    GraphSlot df_graph;
+    std::vector<GraphSlot> df_inj_graphs = std::vector<GraphSlot>(MAXT + 1);
+#endif
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -144,6 +155,9 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
         if (is_attn(l)) b.qsa_ring[l] = L.ring[l];
     b.mtp_qsa_ring = L.mtp_ring;
     b.mrope = L.mrope;
+#if FNX_Q4_35B
+    b.df_kv = L.df_kv;
+#endif
 }
 inline cudaError_t reset_hists(CardBuf& b) { return cudaMemsetAsync(b.ple_hist, 0, (size_t) 9 * D * 4, b.st); }
 // the PLE history (lane L's, or the current lane's when L is null) from row `at`'s snapshot

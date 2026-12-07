@@ -102,8 +102,8 @@ Args parse_args(int argc, char** argv) {
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (a.gguf.empty()) throw std::runtime_error("--native is required");
     if (!a.dflash2_gguf.empty()) {
-#if !FNX_27B
-        throw std::runtime_error("--dflash2 is only supported in FNX_MODEL=27b builds");
+#if !FNX_27B && !FNX_Q4_35B
+        throw std::runtime_error("--dflash2 is only supported in FNX_MODEL=27b or qwen4_35b builds");
 #endif
         if (!a.mtp_dir.empty()) throw std::runtime_error("cannot combine --dflash2 with --mtp");
         if (a.batch > 1) throw std::runtime_error("--dflash2 requires --batch 1");

@@ -5,6 +5,7 @@ struct MoeW {
     size_t row_a;        // row bytes
     int nrows, ncols;
     const char* const* ep;   // or each expert's matrix (VRAM or mapped host memory): DW::ep
+    bool q8_split = false;   // true: each expert is [int8_t q[nrows*ncols] | uint16_t d[nrows*(ncols/32)]]
 };
 __device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return w.ep ? w.ep[e] : w.wa + (size_t) e * w.sa; }
 

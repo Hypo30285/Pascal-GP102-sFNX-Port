@@ -44,31 +44,6 @@ struct LaneDev {
     __half* df_kv = nullptr;          // DFlash2 circular SWA KV buffer [df_n_layer][DF_KV_CAP][2][DF_NKV][DF_HD]
 };
 
-struct DFlash2Buf {
-    float* taps[DF_NTAP_MAX] = {};
-    float* inj_enc = nullptr;
-    float* inj_tmp = nullptr;
-    float* inj_kv = nullptr;
-    void* inj_xq = nullptr;
-    int8_t* inj_xtq = nullptr;
-    float* inj_xtd = nullptr;
-    int* inj_ctl = nullptr;
-    float *R = nullptr, *norm = nullptr, *dyn = nullptr, *qkv = nullptr, *apart = nullptr, *gu = nullptr, *bo = nullptr;
-    float* mask_emb = nullptr;        // pre-uploaded (B - 1) * N mask_token_id embeddings
-    float* gate = nullptr;            // card 0 only: [MAXT * selector_rank]
-    float* head_logits = nullptr;
-    __half* blk_kv = nullptr;
-    void *xq = nullptr, *aq = nullptr, *hq = nullptr, *head_xq = nullptr;
-    int8_t *xtq = nullptr, *atq = nullptr, *htq = nullptr, *head_xtq = nullptr;
-    float *xtd = nullptr, *atd = nullptr, *htd = nullptr, *head_xtd = nullptr;
-    float* tk_v = nullptr;
-    int* tk_i = nullptr;
-    unsigned* tk_err = nullptr;
-    int* ctl = nullptr;               // [2]: {pos0, ring_tag}
-    int* zero_pen = nullptr;
-    float* dummy_par = nullptr;
-};
-
 // the widest q8_1 row a window quantizes: the draft layer's [e | h], the FFN's slice, the attention's heads
 constexpr int S27_XQ_COLS = 2 * N > FFD_CARD_MAX ? (2 * N > S27_NQ * HD ? 2 * N : S27_NQ * HD) : FFD_CARD_MAX;
 static_assert(S27_XQ_COLS >= NVH / NCARD * HS && S27_XQ_COLS >= S27_NQ * HD, "xq holds every row a window quantizes");

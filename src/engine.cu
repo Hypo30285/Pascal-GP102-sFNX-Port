@@ -832,6 +832,9 @@ int Engine::add_lane() {
         L.ple_hist = (float*) take((size_t) 9 * D * 4);
         L.mtp_ring = (uint16_t*) take(ring_bytes);
         L.ctl = dalloc<int>(2);
+#if FNX_Q4_35B
+        if (df_) L.df_kv = dalloc<__half>(cb_[c]->df_kv_bytes / sizeof(__half));
+#endif
         b.lanes.push_back(L);
     }
     return (int) lanes_.size() - 1;
@@ -947,6 +950,10 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
     }
     v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
     if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
+#if FNX_Q4_35B
+    if (kv && b.df_kv && b.df_kv_bytes)
+        v.emplace_back((char*) b.df_kv, b.df_kv_bytes);
+#endif
     // the pages holding positions 0 .. pos (every layer's K/V rows and pooled keys, the draft layer's too)
     if (kv)
         for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
@@ -993,8 +1000,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
-    // gate|up's (Q4_K/Q6_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
-    const bool sh_in = (L.gu_e.type == T_Q4_K || L.gu_e.type == T_Q6_K) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    // gate|up's (Q4_K/Q6_K/split-Q8_0 experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
+    const bool sh_in = (L.gu_e.type == T_Q4_K || L.gu_e.type == T_Q6_K || (L.gu_e.type == T_Q8_0 && L.gu_e.q8_split)) &&
+                       L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
@@ -1101,6 +1109,11 @@ void Engine::enqueue(int T, bool dumps) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_Q4_35B
+            if (df_ && df_->tap_slot[l] >= 0)
+                ck(cudaMemcpyAsync(b.df->taps[df_->tap_slot[l]], b.mixed, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
+                   "dflash2 tap");
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
@@ -1170,6 +1183,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_Q4_35B
+            if (df_ && df_->tap_slot[l] >= 0)
+                ck(cudaMemcpyAsync(b.df->taps[df_->tap_slot[l]], b.mixed, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
+                   "dflash2 tap");
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1249,6 +1267,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_Q4_35B
+            if (df_ && df_->tap_slot[l] >= 0)
+                ck(cudaMemcpyAsync(b.df->taps[df_->tap_slot[l]], b.mixed, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
+                   "dflash2 tap");
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);

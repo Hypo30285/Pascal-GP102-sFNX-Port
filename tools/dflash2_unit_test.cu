@@ -108,7 +108,7 @@ void test_conv_k2() {
     std::printf("  [PASS] test_conv_k2 (B=8, H=5120, side=0+Q8 & side=1+res)\n");
 }
 
-void test_swa_attention_case(int ctx_len) {
+void test_swa_attention_case(int ctx_len, bool causal) {
     constexpr int B = 8;
     constexpr int SWA = 2048;
     constexpr float EPS = 1e-6f;
@@ -153,7 +153,7 @@ void test_swa_attention_case(int ctx_len) {
             d_ctx_kv + (size_t) p0 * 2 * DF_NKV * DF_HD, d_kn, d_pool, nullptr, p0, EPS, ROPE_BASE);
     }
     k_df_blk_prep<<<dim3(DF_NQ + 2 * DF_NKV, B), DF_HD>>>(d_qkv, d_qn, d_kn, d_blk_kv, d_pos, EPS, ROPE_BASE);
-    k_df_attn<<<dim3(DF_ASPLIT, B, DF_NKV), 128>>>(d_qkv, d_pool, d_blk_kv, d_pos, B, SWA, d_apart);
+    k_df_attn<<<dim3(DF_ASPLIT, B, DF_NKV), 128>>>(d_qkv, d_pool, d_blk_kv, d_pos, B, SWA, causal, d_apart);
     k_df_attn_merge_q8<<<dim3(B, DF_NQ), DF_HD>>>(d_apart, d_atq, d_atd);
     ck(cudaDeviceSynchronize(), "attn sync");
 
@@ -212,7 +212,7 @@ void test_swa_attention_case(int ctx_len) {
             std::vector<float> q(DF_HD);
             norm_rope(&h_blk_qkv[(size_t) t * DF_QKV + h * DF_HD], h_qn.data(), p1, q);
 
-            const int n_keys = (ctx_len - lo) + B;
+            const int n_keys = (ctx_len - lo) + (causal ? (t + 1) : B);
             std::vector<float> scores(n_keys);
             float mx = -1e30f;
             for (int ki = 0; ki < n_keys; ++ki) {
@@ -245,23 +245,36 @@ void test_swa_attention_case(int ctx_len) {
 
     cudaFree(d_pool); cudaFree(d_blk_kv); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_ctx_kv);
     cudaFree(d_qkv); cudaFree(d_apart); cudaFree(d_atq); cudaFree(d_atd); cudaFree(d_pos);
-    std::printf("  [PASS] test_swa_attention (ctx_len=%d, max_q8_err=%.5f)\n", ctx_len, max_err);
+    std::printf("  [PASS] test_swa_attention (ctx_len=%d, causal=%d, max_q8_err=%.5f)\n", ctx_len, (int) causal, max_err);
 }
 
 void test_gguf_and_selector() {
+#if FNX_Q4_35B
+    const std::string df_path =
+        "/mnt/nvme_storage/models/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-Z420/dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf";
+    const int64_t exp_mask = 248077;
+    const std::vector<int64_t> exp_tl = {20, 24, 28, 32, 36};
+    const bool exp_causal = true;
+#else
     const std::string df_path = "/mnt/storage_8tb_linux/models/gguf/Qwen3.8-27B-Q8_0/dflash2/Qwen3.8-27B-DFlash2-Q8_0.gguf";
+    const int64_t exp_mask = 248070;
+    const std::vector<int64_t> exp_tl = {6, 20, 34, 48, 62};
+    const bool exp_causal = false;
+#endif
     Gguf g(df_path, false);
     if (g.s("general.architecture") != "dflash") throw std::runtime_error("bad arch");
     if (g.i("dflash.block_count") != 5 || g.i("dflash.block_size") != 8) throw std::runtime_error("bad block meta");
-    if (g.i("tokenizer.ggml.mask_token_id") != 248070) throw std::runtime_error("bad mask_token_id");
+    if (g.i("tokenizer.ggml.mask_token_id") != exp_mask) throw std::runtime_error("bad mask_token_id");
+    const bool causal = g.has("dflash.attention.causal") && g.i("dflash.attention.causal") != 0;
+    if (causal != exp_causal) throw std::runtime_error("bad causal flag");
     const auto tl = g.ia("dflash.target_layers");
-    if (tl != std::vector<int64_t>({6, 20, 34, 48, 62})) throw std::runtime_error("bad target_layers");
+    if (tl != exp_tl) throw std::runtime_error("bad target_layers");
     if (g.tensors().size() != 81) throw std::runtime_error("expected 81 tensors");
     for (const auto& kv : g.tensors()) {
         if (kv.second.type != T_Q8_0 && kv.second.type != T_F32)
             throw std::runtime_error("non-Pascal tensor: " + kv.first);
     }
-    std::printf("  [PASS] test_gguf_audit (81 tensors, Q8_0+F32 clean, taps=[6,20,34,48,62])\n");
+    std::printf("  [PASS] test_gguf_audit (81 tensors, Q8_0+F32 clean, causal=%d)\n", (int) causal);
 }
 
 }  // namespace
@@ -269,8 +282,10 @@ void test_gguf_and_selector() {
 int main() {
     std::printf("=== DFlash 2 Unit Test Suite ===\n");
     test_conv_k2();
-    test_swa_attention_case(17);
-    test_swa_attention_case(2100);
+    test_swa_attention_case(17, false);
+    test_swa_attention_case(2100, false);
+    test_swa_attention_case(17, true);
+    test_swa_attention_case(2100, true);
     test_gguf_and_selector();
     std::printf("=== ALL DFLASH 2 UNIT TESTS PASSED ===\n");
     return 0;

@@ -108,8 +108,9 @@ void check_cards() {
 }
 
 bool lmhead_6p2_enabled() { return env_int("FNX_LMHEAD_6P2", 1) != 0; }
+bool moe_q8s_enabled() { return env_int("FNX_MOE_Q8S", 1) != 0; }
 
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
 int mtp_fasthead_clusters() {
     const long long v = env_int("FNX_MTP_FASTHEAD", 64);
     if (v < 0) throw std::runtime_error("FNX_MTP_FASTHEAD: want >= 0, got " + std::to_string(v));
@@ -123,10 +124,12 @@ std::string resolve_vhead_clusters_path(const std::string& gguf_path) {
         if (access(ep, R_OK) != 0) throw std::runtime_error(std::string("FNX_VHEAD_CLUSTERS: cannot read ") + ep);
         return ep;
     }
+    const char* fname = FNX_Q4_35B ? "qwen4_35b_vhead_clusters_1024.bin" : "qwen38_vhead_clusters_1024.bin";
     const size_t slash = gguf_path.find_last_of('/');
-    const std::string dir_cand = (slash != std::string::npos ? gguf_path.substr(0, slash + 1) : "") + "qwen38_vhead_clusters_1024.bin";
+    const std::string dir_cand = (slash != std::string::npos ? gguf_path.substr(0, slash + 1) : "") + fname;
     if (access(dir_cand.c_str(), R_OK) == 0) return dir_cand;
-    if (access("serve/qwen38_vhead_clusters_1024.bin", R_OK) == 0) return "serve/qwen38_vhead_clusters_1024.bin";
+    const std::string serve_cand = std::string("serve/") + fname;
+    if (access(serve_cand.c_str(), R_OK) == 0) return serve_cand;
     return "";
 }
 
@@ -453,15 +456,34 @@ struct Up {
             throw std::runtime_error(t.name + ": row " + std::to_string(r) + " asked for, it has " + std::to_string(t.nrows()));
         return t.data + (size_t) r * row_bytes;
     }
-    // rows `rows` of a 2-D F32 tensor (ne1 indexes rows)
+    // rows `rows` of a 2-D F32 or Q8_0 tensor (ne1 indexes rows)
     float* f32_rows(const Tensor& t, const std::vector<int>& rows, size_t row_floats) {
-        if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
         if ((size_t) t.ne[0] != row_floats)
             throw std::runtime_error(t.name + " is " + std::to_string(t.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
                                      " its reader takes");
         std::vector<float> h(rows.size() * (size_t) t.ne[0]);
-        for (size_t i = 0; i < rows.size(); ++i)
-            std::memcpy(&h[i * t.ne[0]], row_of(t, rows[i], (size_t) t.ne[0] * 4), (size_t) t.ne[0] * 4);
+        if (t.type == T_F32) {
+            for (size_t i = 0; i < rows.size(); ++i)
+                std::memcpy(&h[i * t.ne[0]], row_of(t, rows[i], (size_t) t.ne[0] * 4), (size_t) t.ne[0] * 4);
+        } else if (t.type == T_Q8_0) {
+            if (row_floats % 32 != 0)
+                throw std::runtime_error(t.name + ": Q8_0 f32_rows needs row_floats multiple of 32");
+            const size_t rb = t.row_bytes();
+            const size_t nb = row_floats / 32;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const uint8_t* row = row_of(t, rows[i], rb);
+                float* dst = &h[i * row_floats];
+                for (size_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = row + b * 34;
+                    uint16_t dh;
+                    std::memcpy(&dh, blk, 2);
+                    const float d = f16_to_f32(dh);
+                    for (int j = 0; j < 32; ++j) dst[b * 32 + j] = d * (float) (int8_t) blk[2 + j];
+                }
+            }
+        } else {
+            throw std::runtime_error(t.name + " is neither F32 nor Q8_0");
+        }
         return put<float>(h.data(), h.size() * 4);
     }
     // Q8_0 -> bf16, the whole tensor; F32 -> bf16 likewise
@@ -586,6 +608,31 @@ struct Up {
             const uint8_t* blk = t.data + b * 34;
             std::memcpy(&d[b], blk, 2);
             std::memcpy(&q[b * 32], blk + 2, 32);
+        }
+        Q8S s;
+        s.q = put<int8_t>(q.data(), q.size());
+        s.d = put<uint16_t>(d.data(), d.size() * 2);
+        return s;
+    }
+    // contiguous row range [r0, r1) of a Q8_0 tensor as split int8 values and f16 scales
+    Q8S q8split_rows(const Tensor& t, int r0, int r1) {
+        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split_rows needs Q8_0");
+        if (t.ne[0] % 32 != 0) throw std::runtime_error(t.name + ": q8split_rows needs ne0 multiple of 32");
+        if (r0 < 0 || r1 <= r0 || r1 > t.nrows())
+            throw std::runtime_error(t.name + ": q8split_rows row range out of bounds");
+        const int rows = r1 - r0;
+        const size_t cols = (size_t) t.ne[0];
+        const size_t rb = t.row_bytes();
+        const size_t nb_row = cols / 32;
+        std::vector<int8_t> q((size_t) rows * cols);
+        std::vector<uint16_t> d((size_t) rows * nb_row);
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* src = row_of(t, r0 + r, rb);
+            for (size_t b = 0; b < nb_row; ++b) {
+                const uint8_t* blk = src + b * 34;
+                std::memcpy(&d[(size_t) r * nb_row + b], blk, 2);
+                std::memcpy(&q[((size_t) r * nb_row + b) * 32], blk + 2, 32);
+            }
         }
         Q8S s;
         s.q = put<int8_t>(q.data(), q.size());
@@ -735,9 +782,35 @@ struct Up {
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t1.ne[2] * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t1.ne[2]; ++e) {
-            std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+        const bool do_split = moe_q8s_enabled() && w.type == T_Q8_0 && (w.n_in % 32 == 0) &&
+                              (((size_t) w.n_out * (size_t) w.n_in) % 16 == 0) && (stride % 16 == 0);
+        if (do_split) {
+            w.q8_split = true;
+            const int half_rows = r1 - r0, nb = w.n_in / 32;
+            const size_t q_bytes = (size_t) w.n_out * (size_t) w.n_in;
+            for (int64_t e = 0; e < t1.ne[2]; ++e) {
+                uint8_t* q_dst = &h[e * stride];
+                uint16_t* d_dst = reinterpret_cast<uint16_t*>(q_dst + q_bytes);
+                for (int r = 0; r < half_rows; ++r) {
+                    const uint8_t* s1 = t1.data + e * src_mat + (size_t) (r0 + r) * w.row_bytes;
+                    const uint8_t* s2 = t2.data + e * src_mat + (size_t) (r0 + r) * w.row_bytes;
+                    uint8_t* q1 = q_dst + (size_t) r * w.n_in;
+                    uint16_t* d1 = d_dst + (size_t) r * nb;
+                    uint8_t* q2 = q_dst + (size_t) (half_rows + r) * w.n_in;
+                    uint16_t* d2 = d_dst + (size_t) (half_rows + r) * nb;
+                    for (int b = 0; b < nb; ++b) {
+                        std::memcpy(&d1[b], s1 + (size_t) b * 34, 2);
+                        std::memcpy(q1 + (size_t) b * 32, s1 + (size_t) b * 34 + 2, 32);
+                        std::memcpy(&d2[b], s2 + (size_t) b * 34, 2);
+                        std::memcpy(q2 + (size_t) b * 32, s2 + (size_t) b * 34 + 2, 32);
+                    }
+                }
+            }
+        } else {
+            for (int64_t e = 0; e < t1.ne[2]; ++e) {
+                std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+                std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            }
         }
         place(w, h, bytes, stride, host_of);
         return w;
@@ -768,9 +841,30 @@ struct Up {
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t.ne[2] * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t.ne[2]; ++e)
-            for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+        const bool do_split = moe_q8s_enabled() && w.type == T_Q8_0 && (w.n_in % 32 == 0) &&
+                              (((size_t) w.n_out * (size_t) w.n_in) % 16 == 0) && (stride % 16 == 0);
+        if (do_split) {
+            w.q8_split = true;
+            const int nb = b1 - b0;
+            const size_t q_bytes = (size_t) w.n_out * (size_t) w.n_in;
+            for (int64_t e = 0; e < t.ne[2]; ++e) {
+                uint8_t* q_dst = &h[e * stride];
+                uint16_t* d_dst = reinterpret_cast<uint16_t*>(q_dst + q_bytes);
+                for (int r = 0; r < w.n_out; ++r) {
+                    const uint8_t* src = t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes;
+                    uint8_t* qr = q_dst + (size_t) r * w.n_in;
+                    uint16_t* dr = d_dst + (size_t) r * nb;
+                    for (int b = 0; b < nb; ++b) {
+                        std::memcpy(&dr[b], src + (size_t) b * 34, 2);
+                        std::memcpy(qr + (size_t) b * 32, src + (size_t) b * 34 + 2, 32);
+                    }
+                }
+            }
+        } else {
+            for (int64_t e = 0; e < t.ne[2]; ++e)
+                for (int r = 0; r < w.n_out; ++r)
+                    std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+        }
         place(w, h, bytes, stride, host_of);
         return w;
     }
@@ -934,7 +1028,10 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks, clusters_file);
     return;
 #endif
+#if !FNX_Q4_35B
     (void) clusters_file;
+#endif
+    auto has_t = [&](int l, const char* s) { return st.has("blk." + std::to_string(l) + "." + s); };
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
@@ -954,9 +1051,18 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
-            w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
+            const std::string di_s = std::string(hp[h]) + "down_inject.weight";
+            if (has_t(l, di_s.c_str())) {
+                const Tensor& di = L(l, di_s.c_str());
+                if (di.ne[0] != D || di.ne[1] != LR + HC)
+                    throw std::runtime_error("fnx: " + di.name + " has wrong shape for hc down_inject");
+                w.hc_down[h] = up.q8split_rows(di, 0, LR);
+                w.hc_inj[h] = up.q8split_rows(di, LR, LR + HC);
+            } else {
+                w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
+                w.hc_inj[h] = up.q8split_any(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+            }
             w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
-            w.hc_inj[h] = up.q8split_any(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -966,8 +1072,23 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
-            w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
+            if (has_t(l, "attn_qkv_gate.weight")) {
+                std::vector<int> qkvz_rows = conv_rows;
+                const int z_off = (2 * NKH + NVH) * HS;
+                for (int zr : zrows) qkvz_rows.push_back(z_off + zr);
+                w.qkvz = up.dense(up.rows(L(l, "attn_qkv_gate.weight"), qkvz_rows));
+            } else {
+                w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+            }
+            if (has_t(l, "ssm_beta_alpha.weight")) {
+                std::vector<int> ab_rows;
+                ab_rows.reserve(2 * vheads.size());
+                for (int vh : vheads) ab_rows.push_back(NVH + vh);   // alpha first in qwen4exp ssm_beta_alpha
+                for (int vh : vheads) ab_rows.push_back(vh);          // beta second
+                w.ab = up.f32_rows(L(l, "ssm_beta_alpha.weight"), ab_rows, N);
+            } else {
+                w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
+            }
             w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
@@ -1105,10 +1226,21 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
     {
         const Tensor& out_t = st.t(NL, "output.weight");
-        if (lmhead_6p2_enabled() && out_t.type == T_Q8_0 && (out_t.ne[0] & 511) == 0)
+        if (lmhead_6p2_enabled() && out_t.type == T_Q8_0 && (out_t.ne[0] & 511) == 0) {
+#if FNX_Q4_35B
+            if (!clusters_file.empty()) {
+                CardClusterSlice cs;
+                load_vhead_clusters_for_card(clusters_file, N, c.v0, c.v1, cs);
+                c.out_6p2 = up.vhead_6p2(out_t, c.v0, c.v1, cs.perm_to_vocab.data(), cs.vocab_to_local.data());
+                c.out_cent_f16 = up.put<uint16_t>(cs.cent_f16.data(), cs.cent_f16.size() * 2);
+                c.out_cluster_off = up.put<int32_t>(cs.cluster_off.data(), cs.cluster_off.size() * 4);
+                c.out_n_clusters = cs.n_clusters;
+            } else
+#endif
             c.out_6p2 = up.vhead_6p2(out_t, c.v0, c.v1);
-        else
+        } else {
             c.out = up.dense(up.rows(out_t, range(c.v0, c.v1)));
+        }
     }
     st.done(NL);
     if (cpu_mode) {
@@ -1194,7 +1326,7 @@ struct MtpFiles {
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
-#if !FNX_27B
+#if !FNX_27B && !FNX_Q4_35B
         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -1763,7 +1895,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+    const int64_t nextn_n = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+    if (g.i(p + "block_count") != NL + nextn_n || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
@@ -1934,6 +2067,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                          "', the engine stops on it as " + want);
     }
     if (how != Load::PLAIN) throw std::runtime_error("27b: plain loads only (the lab's holder does not hold the 27B)");
+#elif FNX_Q4_35B
+    {
+        const std::vector<std::string>& toks = g.tokens();
+        for (const auto& [id, want] : {std::pair{248044, "<|endoftext|>"}, std::pair{248045, "<|im_start|>"}, std::pair{248046, "<|im_end|>"}})
+            if ((size_t) id >= toks.size() || toks[(size_t) id] != want)
+                throw std::runtime_error("qwen4: token " + std::to_string(id) + " is '" + ((size_t) id < toks.size() ? toks[(size_t) id] : "") +
+                                         "', expected " + want);
+    }
 #endif
     if (how == Load::ATTACH) {   // a lab worker: the holder's weights are mapped already; take its tables, place the experts
         if (!image) throw std::runtime_error("fnx: attaching needs the holder's image");
@@ -2018,7 +2159,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #endif
     const std::string clusters_file =
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
         lmhead_6p2_enabled() ? resolve_vhead_clusters_path(path) : "";
 #else
         "";
@@ -2115,7 +2256,7 @@ void Model::choose_residency() {
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
     if (cpu_s && std::strcmp(cpu_s, "0") && std::strcmp(cpu_s, "1"))
         throw std::runtime_error(std::string("fnx: FNX_CPU_EXPERTS: 0 or 1, not '") + cpu_s + "'");
-    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
+    const bool cache = FNX_Q4_35B ? (ram_s && std::strcmp(ram_s, "off") != 0) : !(ram_s && !std::strcmp(ram_s, "off"));
     double ram_gib = 3.0;
     if (ram_s && cache) {
         char* end = nullptr;
@@ -2135,7 +2276,7 @@ void Model::choose_residency() {
             throw std::runtime_error("fnx: FNX_CPU_EXPERTS=1 uses static hot VRAM residency and cannot be combined with FNX_ARENA=1");
         arena = false;
     } else {
-        arena = !arena_s || !std::strcmp(arena_s, "1");
+        arena = !arena_s ? cache : !std::strcmp(arena_s, "1");
     }
     if (arena && !cache) throw std::runtime_error("fnx: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
 
@@ -2306,7 +2447,7 @@ void card_fields(CardW& c, F f) {
         f(c.bytes), f(c.host_bytes), f(c.resident_mask);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 984, "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == (FNX_Q4_35B ? 952 : 984), "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

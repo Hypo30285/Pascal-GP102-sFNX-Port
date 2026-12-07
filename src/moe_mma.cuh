@@ -109,7 +109,7 @@ __device__ __forceinline__ void mm_put_k(const uint4& hd, const uint4& qv, const
 template <> struct MmTile<GGML_TYPE_Q4_K> {
     uint4 hd, qv;
     bool live;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int, bool = false) {
         const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
         const int j = (k0 % 256) / 64 + i / 2, l0 = 16 * (i % 2);
         live = row < nrows;
@@ -124,7 +124,7 @@ template <> struct MmTile<GGML_TYPE_Q4_K> {
 template <> struct MmTile<GGML_TYPE_Q5_K> {
     uint4 hd, hv, qv;
     bool live;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int, bool = false) {
         const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
         const int j = (k0 % 256) / 64 + i / 2, l0 = 16 * (i % 2);
         live = row < nrows;
@@ -140,7 +140,7 @@ template <> struct MmTile<GGML_TYPE_Q5_K> {
 template <> struct MmTile<GGML_TYPE_Q5_1> {
     uint2 v[3];
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc, bool = false) {
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
         item = u * 32 < kc;
         live = item && row < nrows;
@@ -183,14 +183,24 @@ template <> struct MmTile<GGML_TYPE_Q5_1> {
 template <> struct MmTile<GGML_TYPE_Q8_0> {
     uint16_t v[17];
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc, bool q8_split = false) {
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
         item = u * 32 < kc;
         live = item && row < nrows;
         if (live) {
-            const uint16_t* b = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 34);
+            if (q8_split) {
+                const size_t nb = row_a / 34, ncols = nb * 32;
+                const int blk = k0 / 32 + u;
+                const uint16_t* d = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) nrows * ncols);
+                v[0] = d[(size_t) row * nb + blk];
+                const uint16_t* q = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * ncols + (size_t) blk * 32);
 #pragma unroll
-            for (int l = 0; l < 17; ++l) v[l] = b[l];
+                for (int l = 0; l < 16; ++l) v[1 + l] = q[l];
+            } else {
+                const uint16_t* b = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 34);
+#pragma unroll
+                for (int l = 0; l < 17; ++l) v[l] = b[l];
+            }
         }
     }
     // the signed quants offset by 128 (bytes 0..255), so the f16 is 1152 + q: minus 1152, times d
@@ -221,7 +231,7 @@ template <> struct MmTile<GGML_TYPE_Q6_K> {
     uint16_t ql[16], qh[16], dh;
     int8_t sc0, sc1;
     bool live, item;
-    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc, bool = false) {
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
         item = u * 32 < kc;
         live = item && row < nrows;
@@ -361,7 +371,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     MmX xt;
     xt.rows(jb, nt);
 #pragma unroll
-    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, 0, min(MM_KC, w.ncols));
+    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, 0, min(MM_KC, w.ncols), w.q8_split);
     xt.fetch(x, ldx, 0, min(MM_KC, w.ncols));
     for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
         const int kc = min(MM_KC, w.ncols - k0);
@@ -372,7 +382,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
         if (k0 + MM_KC < w.ncols) {
             const int kn = min(MM_KC, w.ncols - k0 - MM_KC);
 #pragma unroll
-            for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn);
+            for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn, w.q8_split);
             xt.fetch(x, ldx, k0 + MM_KC, kn);
         }
         if (tb < nt) {
@@ -705,14 +715,24 @@ __global__ void __launch_bounds__(DP_THREADS, 4) k_pf_moe_dp4a(MoeW w, const Big
                 sw8[h128 * 4 + pair][kw][r] = dp_q6_sign((ql & 0x0F0F0F0Fu) | (((qh >> sh_lo) & 0x03030303u) << 4));
                 sw8[h128 * 4 + 2 + pair][kw][r] = dp_q6_sign(((ql >> 4) & 0x0F0F0F0Fu) | (((qh >> sh_hi) & 0x03030303u) << 4));
             } else if constexpr (TYPE == GGML_TYPE_Q8_0) {
-                dp_load_row_coop<false>(raw8, row_p + (size_t) k8 * 34, chunk * 34, lane);
-                if (lane < chunk) sdw[lane][r] = __half2float(__ushort_as_half(raw16[lane * 17]));
+                if (w.q8_split) {
+                    const int8_t* we_q = reinterpret_cast<const int8_t*>(we) + (size_t) gr * w.ncols + (size_t) k8 * 32;
+                    const uint16_t* we_d = reinterpret_cast<const uint16_t*>(we + (size_t) w.nrows * w.ncols) + (size_t) gr * nb + k8;
+                    if (lane < chunk) sdw[lane][r] = __half2float(__ushort_as_half(__ldg(we_d + lane)));
+                    const int* qp = reinterpret_cast<const int*>(we_q);
+                    const int nw = chunk * 8;
+                    if (lane < nw) sw8[lane >> 3][lane & 7][r] = __ldg(qp + lane);
+                    if (lane + 32 < nw) sw8[(lane + 32) >> 3][lane & 7][r] = __ldg(qp + lane + 32);
+                } else {
+                    dp_load_row_coop<false>(raw8, row_p + (size_t) k8 * 34, chunk * 34, lane);
+                    if (lane < chunk) sdw[lane][r] = __half2float(__ushort_as_half(raw16[lane * 17]));
 #pragma unroll
-                for (int s2 = 0; s2 < 2; ++s2) {
-                    const int sb = s2 * 4 + (lane >> 3);
-                    if (sb < chunk) {
-                        const int kw = lane & 7, h0 = sb * 17 + 1 + kw * 2;
-                        sw8[sb][kw][r] = (int) ((uint32_t) raw16[h0] | ((uint32_t) raw16[h0 + 1] << 16));
+                    for (int s2 = 0; s2 < 2; ++s2) {
+                        const int sb = s2 * 4 + (lane >> 3);
+                        if (sb < chunk) {
+                            const int kw = lane & 7, h0 = sb * 17 + 1 + kw * 2;
+                            sw8[sb][kw][r] = (int) ((uint32_t) raw16[h0] | ((uint32_t) raw16[h0 + 1] << 16));
+                        }
                     }
                 }
             } else if constexpr (TYPE == GGML_TYPE_Q5_1) {

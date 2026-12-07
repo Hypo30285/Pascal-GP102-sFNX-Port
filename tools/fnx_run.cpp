@@ -36,6 +36,7 @@
 #include <stdexcept>
 
 #include "../src/engine.hpp"
+#include "../src/dflash2.hpp"
 #include "batch_check.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
@@ -965,11 +966,11 @@ static bool lab_mode(const std::string& mode) {
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
-                       mode == "spec" || mode == "logits";
+                       mode == "dflash2" || mode == "spec" || mode == "logits";
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
-               "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
+               "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | dflash2 DFLASH2.gguf PROMPT.bin [N] [K] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -984,8 +985,106 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     // FNX_MAX_CTX: the context the engine allocates for (default 4096); FNX_LANES: lanes the K/V pool has room for
     std::optional<fnx::Mtp> mtp_mode;   // mode mtp's draft layer, made before the engine
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
+#if FNX_27B || FNX_Q4_35B
+    std::optional<fnx::DFlash2> df_mode;
+    if (mode == "dflash2" && argc >= 5) df_mode.emplace(m, argv[3]);
+#endif
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
+    if (mode == "dflash2") {
+#if !(FNX_27B || FNX_Q4_35B)
+        throw std::runtime_error("dflash2 mode requires FNX_MODEL=27b or qwen4_35b");
+#else
+        if (argc < 5) { std::fprintf(stderr, "dflash2 needs DFLASH2.gguf PROMPT.bin [N] [K]\n"); return 2; }
+        e.dflash2_attach(*df_mode);
+        const std::vector<int> prompt = ref_tokens(argv[4]);
+        if (prompt.empty()) { std::fprintf(stderr, "dflash2: empty prompt\n"); return 2; }
+        const int n_gen = argc > 5 ? std::atoi(argv[5]) : 200;
+        const int K = argc > 6 ? std::atoi(argv[6]) : e.dflash2_max_drafts();
+        if (K < 0 || K > e.dflash2_max_drafts()) {
+            std::fprintf(stderr, "dflash2: K must be 0..%d\n", e.dflash2_max_drafts());
+            return 2;
+        }
+        const bool batched = fnx::env_int("FNX_PREFILL", 1) != 0;
+        const auto t_read = std::chrono::steady_clock::now();
+        std::vector<int> ctx(prompt), out, df_drafts;
+        if (batched && prompt.size() > 1) {
+            e.prefill(std::vector<int>(prompt.begin(), prompt.end() - 1), prompt.back());
+            const int p0 = e.pos();
+            const std::vector<int> o = e.verify({prompt.back()});
+            e.commit(1);
+            out.push_back(o[0]);
+            ctx.push_back(o[0]);
+            if (K && o[0] != 248046 && o[0] != 248044) {
+                e.dflash2_inject(1, p0);
+                e.dflash2_draft(e.pos(), o[0], df_drafts);
+            }
+        } else {
+            std::vector<int> o;
+            int last_p0 = 0, last_t = 0;
+            for (size_t i = 0; i < prompt.size(); i += fnx::MAXT) {
+                const int p0 = e.pos();
+                std::vector<int> w(prompt.begin() + i, prompt.begin() + std::min(prompt.size(), i + fnx::MAXT));
+                o = e.verify(w);
+                e.commit((int) w.size());
+                e.dflash2_inject((int) w.size(), p0);
+                last_p0 = p0, last_t = (int) w.size();
+            }
+            (void) last_p0;
+            (void) last_t;
+            out.push_back(o.back());
+            ctx.push_back(o.back());
+            if (K && o.back() != 248046 && o.back() != 248044)
+                e.dflash2_draft(e.pos(), o.back(), df_drafts);
+        }
+        const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_read).count();
+        std::fprintf(stderr, "prompt: %zu tokens in %.2f s (%.0f tok/s, %s)\n",
+                     prompt.size(), pf_s, prompt.size() / std::max(1e-9, pf_s), batched ? "prompt path" : "windows");
+
+        int rounds = 0;
+        long offered = 0, accepted = 0;
+        double gpu_ms = 0, draft_ms = 0;
+        const auto t_dec = std::chrono::steady_clock::now();
+        while ((int) out.size() < n_gen && out.back() != 248046 && out.back() != 248044) {
+            const int p = e.pos();
+            std::vector<int> d;
+            if (K && !df_drafts.empty()) {
+                const int use_k = std::min(K, (int) df_drafts.size());
+                d.assign(df_drafts.begin(), df_drafts.begin() + use_k);
+            }
+            std::vector<int> win{ctx.back()};
+            win.insert(win.end(), d.begin(), d.end());
+            const std::vector<int> o = e.verify(win);
+            gpu_ms += e.last_gpu_ms;
+            int a = 0;
+            while (a < (int) d.size() && d[a] == o[a]) ++a;
+            e.commit(a + 1);
+            ++rounds;
+            offered += (long) d.size();
+            accepted += a;
+            for (int i = 0; i <= a; ++i) {
+                out.push_back(o[i]);
+                ctx.push_back(o[i]);
+            }
+            if (o[a] == 248046 || o[a] == 248044) break;
+            if (K) {
+                const auto td = std::chrono::steady_clock::now();
+                e.dflash2_inject(a + 1, p);
+                e.dflash2_draft(e.pos(), o[a], df_drafts);
+                draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+            }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec).count();
+        const size_t dec_toks = out.size() > 1 ? out.size() - 1 : 0;
+        if (rounds)
+            std::printf("decode: %zu tokens in %.0f ms, %.1f tok/s, %.2f tokens a round, %.2f ms a round (verify gpu %.2f, drafting %.2f), drafts %ld of %ld\n",
+                        dec_toks, ms, dec_toks * 1000.0 / std::max(1e-6, ms), (double) dec_toks / rounds,
+                        ms / rounds, gpu_ms / rounds, draft_ms / rounds, accepted, offered);
+        else
+            std::printf("decode: 0 decode tokens after prompt\n");
+        return 0;
+#endif
+    }
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
         return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],

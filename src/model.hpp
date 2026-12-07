@@ -23,8 +23,8 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#ifndef FNX_27B
-#error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+#if !defined(FNX_27B) || !defined(FNX_Q4_35B)
+#error "FNX_27B or FNX_Q4_35B is unset: build through the Makefile (make FNX_MODEL=fnx, 27b or qwen4_35b)"
 #endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
@@ -36,6 +36,12 @@ constexpr int FFD = 17408;                             // the dense FFN's width
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
+#elif FNX_Q4_35B
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
+constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
+constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+constexpr int FFD = 6144;                              // DFlash2 dense FFN width
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -49,7 +55,7 @@ constexpr int MAXT = 16;                               // rows per window
 constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
-constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = FNX_Q4_35B ? 128 : 160;
 
 }  // namespace fnx
 
@@ -96,6 +102,7 @@ struct DW {
     void* p = nullptr;
     uint32_t type = 0;
     int n_in = 0, n_out = 0;   // the slice's shape
+    bool q8_split = false;     // routed Q8_0 experts packed per expert as [int8 q[n_out*n_in] | uint16 d[n_out*(n_in/32)]]
     size_t row_bytes = 0;
     Q8S s;                     // dense Q8_0 matrices: the split layout instead of p (see Up::dense)
     // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the

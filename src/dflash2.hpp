@@ -1,10 +1,12 @@
-// DFlash 2 block-diffusion speculative drafter for Qwen3.8-27B (FNX_MODEL=27b).
+// DFlash 2 block-diffusion speculative drafter for Qwen3.8-27B (FNX_MODEL=27b) & Qwen4-35B-A3B (FNX_MODEL=qwen4_35b).
 // Runs the 5-layer DFlash2 draft model tensor-parallel across all NCARD GPUs (BAR1 P2P),
 // sharing the target model's CPU token embeddings and sharded 6+2 LM head, while keeping
 // selector_predecessor / selector_successor in mmap'd host memory (0 MiB VRAM).
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +16,7 @@
 
 namespace fnx {
 
-#if FNX_27B
+#if FNX_27B || FNX_Q4_35B
 
 constexpr int DF_NL_MAX = 8;
 constexpr int DF_NTAP_MAX = 8;
@@ -27,12 +29,41 @@ constexpr int DF_NGROUPS = N / DF_CG;
 constexpr int DF_CPROJ = 2 * DF_CK * DF_NGROUPS;
 constexpr int DF_ASPLIT = 16;
 
-constexpr int DF_NQH = 32;
-constexpr int DF_NKVH = 8;
+constexpr int DF_NQH = FNX_Q4_35B ? 16 : 32;
+constexpr int DF_NKVH = FNX_Q4_35B ? 2 : 8;
 constexpr int DF_NQ = DF_NQH / NCARD;
 constexpr int DF_NKV = DF_NKVH / NCARD;
 constexpr int DF_QPK = DF_NQ / DF_NKV;
 constexpr int DF_QKV = (DF_NQ + 2 * DF_NKV) * DF_HD;
+
+constexpr int df_fd_lo(int n, int c) {
+    return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n));
+}
+
+struct DFlash2Buf {
+    float* taps[DF_NTAP_MAX] = {};
+    float* inj_enc = nullptr;
+    float* inj_tmp = nullptr;
+    float* inj_kv = nullptr;
+    void* inj_xq = nullptr;
+    int8_t* inj_xtq = nullptr;
+    float* inj_xtd = nullptr;
+    int* inj_ctl = nullptr;
+    float *R = nullptr, *norm = nullptr, *dyn = nullptr, *qkv = nullptr, *apart = nullptr, *gu = nullptr, *bo = nullptr;
+    float* mask_emb = nullptr;        // pre-uploaded (B - 1) * N mask_token_id embeddings
+    float* gate = nullptr;            // card 0 only: [MAXT * selector_rank]
+    float* head_logits = nullptr;
+    __half* blk_kv = nullptr;
+    void *xq = nullptr, *aq = nullptr, *hq = nullptr, *head_xq = nullptr;
+    int8_t *xtq = nullptr, *atq = nullptr, *htq = nullptr, *head_xtq = nullptr;
+    float *xtd = nullptr, *atd = nullptr, *htd = nullptr, *head_xtd = nullptr;
+    float* tk_v = nullptr;
+    int* tk_i = nullptr;
+    unsigned* tk_err = nullptr;
+    int* ctl = nullptr;               // [2]: {pos0, ring_tag}
+    int* zero_pen = nullptr;
+    float* dummy_par = nullptr;
+};
 
 struct DFlash2LayerW {
     const float* attn_norm = nullptr;

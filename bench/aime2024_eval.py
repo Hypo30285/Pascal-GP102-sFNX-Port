@@ -155,23 +155,23 @@ def detect_model_id(base_url: str) -> str:
     with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     models = data.get("data") or []
-    return models[0]["id"] if models else "qwen3.8-27b-q8_0-dflash2-z420"
+    return models[0]["id"] if models else "qwen4-35b-a3b-uncensored-q8_0-dflash2-z420"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base-url", default="http://127.0.0.1:8098/v1")
-    ap.add_argument("--model-label", default="qwen3.8-27b-q8_0-dflash2-z420")
-    ap.add_argument("--server-log", default="/mnt/storage_8tb_linux/python_projects/sfnx-sm61/serve/sfnx-27b-dflash2-z420.log")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8099/v1")
+    ap.add_argument("--model-label", default="qwen4-35b-a3b-uncensored-q8_0-dflash2-z420")
+    ap.add_argument("--server-log", default="/mnt/storage_8tb_linux/python_projects/sfnx-qwen4-35b/serve/sfnx-qwen4-35b-dflash2-z420.log")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--temperature", type=float, default=0.6)
-    ap.add_argument("--think-temperature", type=float, default=-1.0)
+    ap.add_argument("--think-temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--presence-penalty", type=float, default=1.0)
     ap.add_argument("--penalty-last-n", type=int, default=4096)
-    ap.add_argument("--thinking-budget", type=int, default=12288)
-    ap.add_argument("--max-tokens", type=int, default=20480)
+    ap.add_argument("--thinking-budget", type=int, default=32768)
+    ap.add_argument("--max-tokens", type=int, default=40960)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()

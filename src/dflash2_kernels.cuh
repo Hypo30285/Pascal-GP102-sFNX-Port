@@ -1,4 +1,4 @@
-// Pascal (sm_61) CUDA kernels for DFlash 2 block-diffusion drafting (FNX_MODEL=27b).
+// Pascal (sm_61) CUDA kernels for DFlash 2 block-diffusion drafting (27B and Qwen4-35B-A3B).
 // All kernels enforce: 0 HFMA2/HMUL2/HADD2/HMMA, 0 trap, <= 48 KB SMEM, STACK:0.
 #pragma once
 
@@ -8,9 +8,26 @@
 #include <stdint.h>
 
 #include "dflash2.hpp"
-#include "s27_impl.hpp"
 
 namespace fnx {
+
+// Whole-block reduction (up to 1024 threads / 32 warps); sh holds blockDim.x / 32 floats.
+__device__ __forceinline__ float df_block_sum(float v, float* sh) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    if (threadIdx.x == 0) sh[0] = v;
+    __syncthreads();
+    const float r = sh[0];
+    __syncthreads();
+    return r;
+}
 
 // Block reduction over 128 threads (4 warps) using 4 floats of shared memory.
 __device__ __forceinline__ float df_sum128(float v, float* sh) {
@@ -37,7 +54,7 @@ k_df_rms_norm_q8(const float* __restrict__ src, const float* __restrict__ w, flo
         const float v = x[i];
         q += v * v;
     }
-    const float s = rsqrtf(s27_block_sum(q, sh) / (float) N + eps);
+    const float s = rsqrtf(df_block_sum(q, sh) / (float) N + eps);
     const int lane = threadIdx.x & 31;
     for (int bl = threadIdx.x >> 5; bl < N / 32; bl += blockDim.x >> 5) {
         const int i = bl * 32 + lane;
@@ -198,19 +215,19 @@ k_df_blk_prep(float* __restrict__ qkv, const float* __restrict__ qn, const float
     else blk_kv[(size_t) t * (2 * DF_NKV * DF_HD) + (size_t) (h - DF_NQ) * DF_HD + i] = __float2half_rn(x[i]);
 }
 
-// Non-causal SWA GQA attention for DFlash2 noise block [B] over injected KV ring [0, pos0) + blk_kv [0, B).
-// Exact SWA window: p0 in [max(0, (pos0 + t) - (swa_window - 1)), pos0 - 1] union noise block [pos0, pos0 + B - 1].
+// SWA GQA attention for DFlash2 noise block [B] over injected KV ring [0, pos0) + blk_kv [0, B) (causal or non-causal).
+// Exact SWA window: p0 in [max(0, (pos0 + t) - (swa_window - 1)), pos0 - 1] union noise block [pos0, pos0 + (causal ? t : B - 1)].
 // Grid: dim3(DF_ASPLIT, B, DF_NKV), Block: 128 (4 warps, 4 dims per lane via uint2 loads).
 static __global__ void __launch_bounds__(128, 4)
 k_df_attn(const float* __restrict__ qkv, const __half* __restrict__ kv_layer_pool, const __half* __restrict__ blk_kv,
-          const int* __restrict__ pos0p, int B, int swa_window, float* __restrict__ part) {
+          const int* __restrict__ pos0p, int B, int swa_window, bool causal, float* __restrict__ part) {
     const int s = blockIdx.x, t = blockIdx.y, kvh = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int pos0 = *pos0p;
     const int p1 = pos0 + t;
     const int ctx_lo = max(0, p1 - (swa_window - 1));
     const int n_ctx = max(0, pos0 - ctx_lo);
-    const int total = n_ctx + B;
+    const int total = n_ctx + (causal ? (t + 1) : B);
     const int chunk = (total + DF_ASPLIT - 1) / DF_ASPLIT;
     const int i0 = s * chunk;
     const int i1 = min(total, i0 + chunk);

@@ -47,7 +47,8 @@ CUDA_LIB := $(if $(wildcard $(CUDA)/targets/x86_64-linux/lib/libcudart.so),$(CUD
 # block (GCH_REC_SMEM, src/gdn_prompt.cuh) and Turing gives 64.
 # build/arch holds the arch the objects in build/ were made for, as build/ncard holds the count, and build/cuda the nvcc
 # and its version
-ARCH ?= 70
+# Target GPU architecture (default 61 = Pascal GP102 / Quadro P6000 on HP Z420; override ARCH=70 or 86 for Volta/Ampere).
+ARCH ?= 61
 # stripped, as " 86" from the environment would split the flags and never match its stamp; then one word, as $(filter)
 # matches word by word and "86 90" would pass it
 override ARCH := $(strip $(ARCH))
@@ -65,6 +66,7 @@ tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
 MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
+# test-bin needs -DFNX_Q4_35B too
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test $(if $(filter 0,$(FNX_27B)),bin/test_kq_avx1,)
 CONFIG ?= serve/sfnx.json
@@ -107,20 +109,23 @@ endif
 # Strict Ivy Bridge host SIMD flags for CPU cold-expert AVX1+F16C kernels (zero AVX2/FMA/BMI2)
 KQ_AVX1_ISA := -O3 -march=ivybridge -mtune=ivybridge -mavx -msse4.2 -mf16c -mno-avx2 -mno-fma
 NVFLAGS += $(if $(HOST_ISA),-Xcompiler "$(HOST_ISA)")
-# the model (src/model.hpp): fnx (Flash-Next, prod) or 27b (Qwen3.8-27B: src/s27_*, bin/s27_run). build/model holds
-# it as build/ncard holds the count; the 27B is built for two, three or four cards (src/s27_attn.cuh: every card reads
-# as many KV heads), other counts refused
+# the model (src/model.hpp): fnx (Flash-Next, prod), 27b (Qwen3.8-27B: src/s27_*, bin/s27_run), or qwen4_35b (Qwen4-35B-A3B).
 FNX_MODEL ?= fnx
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx or 27b, not '$(FNX_MODEL)'))
+$(if $(filter fnx 27b qwen4_35b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 27b or qwen4_35b, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
+$(if $(and $(filter qwen4_35b,$(FNX_MODEL)),$(filter-out 2 4 8,$(FNX_NCARD))),$(error FNX_MODEL=qwen4_35b: two, four or eight cards, not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
-NVFLAGS += -DFNX_27B=$(FNX_27B)
-# the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next only (the 27B loads plain); refused
+FNX_Q4_35B := $(if $(filter qwen4_35b,$(FNX_MODEL)),1,0)
+FNX_DF2 := $(if $(filter 1,$(FNX_27B) $(FNX_Q4_35B)),1,0)
+NVFLAGS += -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B)
+# the 27B's own programs (make FNX_MODEL=27b), DFlash2 tests (27b or qwen4_35b), and the lab, which holds Flash-Next only; refused
 # before the stamps below, which a refused make must leave as they were
-S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe bin/dflash2_unit_test
+S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
+DF2_BIN := bin/dflash2_unit_test
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
+$(if $(and $(filter 0,$(FNX_DF2)),$(filter $(DF2_BIN),$(MAKECMDGOALS))),$(error $(filter $(DF2_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b or qwen4_35b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's, not FNX_MODEL=27b's))
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
@@ -139,25 +144,33 @@ $(call stamp,build/cuda,$(NVCC_ID))
 STAMPS := build/ncard build/arch build/cuda build/model
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -DFNX_27B=$(FNX_27B) -o $@ tools/gguf_test.cpp src/gguf.cpp
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/gguf_test.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -pthread -DFNX_27B=$(FNX_27B) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -pthread -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -DFNX_27B=$(FNX_27B) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_27B=$(FNX_27B) -o $@ tools/batch_plan_test.cpp
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -o $@ tools/pf_ring_plan_test.cpp
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/pf_ring_plan_test.cpp
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -o $@ tools/rope_test.cpp
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -o $@ tools/card_check_test.cpp
+	mkdir -p bin && $(HOSTCXX) -O2 -std=c++17 $(HOST_ISA) -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -o $@ tools/card_check_test.cpp
+
+# Pure C11 DevVault v3.3 day-to-day grounding & ontology/syntax proxy (:8098 -> :8099, libc + pthread only)
+CC_PURE ?= gcc
+PURE_C_ISA := -march=ivybridge -mtune=ivybridge -mavx -msse4.2 -mf16c -mno-avx2 -mno-fma
+bin/z420_devvault_proxy: tools/z420_devvault_proxy.c tools/z420_proxy_core.h
+	mkdir -p bin && $(CC_PURE) -std=c11 -O3 $(PURE_C_ISA) -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -s -o $@ tools/z420_devvault_proxy.c -lm
+bin/z420_proxy_test: tools/z420_proxy_test.c tools/z420_proxy_core.h
+	mkdir -p bin && $(CC_PURE) -std=c11 -O2 $(PURE_C_ISA) -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -o $@ tools/z420_proxy_test.c -lm
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
@@ -167,16 +180,16 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,)
 FNX_CPU_OBJ := $(if $(filter 0,$(FNX_27B)),build/kq_avx1.o,)
-S27_DF_OBJ := $(if $(filter 1,$(FNX_27B)),build/s27_dflash2.o,)
+S27_DF_OBJ := $(if $(filter 1,$(FNX_DF2)),build/s27_dflash2.o,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o $(FNX_CPU_OBJ) $(S27_DF_OBJ) build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
 PIC := -Xcompiler -fPIC
 build/kq_avx1.o: src/kq_avx1.cpp $(STAMPS)
 	@mkdir -p build
-	$(HOSTCXX) $(KQ_AVX1_ISA) -std=c++17 -fPIC -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH) -DFNX_27B=$(FNX_27B) -Isrc -I$(CUDA_INC) -I$(GG)/include -I$(GG)/src -MD -MF build/kq_avx1.d -c -o $@ $<
+	$(HOSTCXX) $(KQ_AVX1_ISA) -std=c++17 -fPIC -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH) -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -Isrc -I$(CUDA_INC) -I$(GG)/include -I$(GG)/src -MD -MF build/kq_avx1.d -c -o $@ $<
 test_kq_avx1: bin/test_kq_avx1
 bin/test_kq_avx1: tools/test_kq_avx1.cpp build/kq_avx1.o $(STAMPS)
 	@mkdir -p bin
-	$(HOSTCXX) $(KQ_AVX1_ISA) -std=c++17 -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH) -DFNX_27B=$(FNX_27B) -Isrc -I$(CUDA_INC) -I$(GG)/include -I$(GG)/src -o $@ tools/test_kq_avx1.cpp build/kq_avx1.o -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -Wl,-rpath,$(CUDA)/lib -lcudart -lpthread
+	$(HOSTCXX) $(KQ_AVX1_ISA) -std=c++17 -pthread -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH) -DFNX_27B=$(FNX_27B) -DFNX_Q4_35B=$(FNX_Q4_35B) -Isrc -I$(CUDA_INC) -I$(GG)/include -I$(GG)/src -o $@ tools/test_kq_avx1.cpp build/kq_avx1.o -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -Wl,-rpath,$(CUDA)/lib -lcudart -lpthread
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_KPART=$* -MD -MF build/kernels_p$*.d -c -o $@ $<
